@@ -1,0 +1,13 @@
+{
+  "name": "trunkstate-monorepo",
+  "private": true,
+  "workspaces": ["packages/*", "apps/*"],
+  "scripts": {
+    "test": "npm test --workspace trunkstate",
+    "typecheck": "npm run typecheck --workspace trunkstate"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  }
+}
