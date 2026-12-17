@@ -1,0 +1,13 @@
+{
+  "name": "trunkstate",
+  "version": "0.0.1",
+  "description": "State as a branching event log: undo/redo, time travel and (soon) offline-first sync built into the model.",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "license": "MIT"
+}
