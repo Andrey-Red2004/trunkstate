@@ -479,13 +479,11 @@ export class Store implements CollectionHost {
         ) {
           throw new Error('trunkstate: malformed branch entry');
         }
-        ids.add(b.id);
-        incomingBranches.push(b);
-      }
-      for (const b of incomingBranches) {
         if (!ids.has(b.parent)) {
           throw new Error(`trunkstate: branch "${b.id}" references missing parent "${b.parent}"`);
         }
+        ids.add(b.id);
+        incomingBranches.push(b);
       }
     }
 
