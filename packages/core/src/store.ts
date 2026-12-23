@@ -4,9 +4,7 @@ import { planMerge } from './merge';
 import { EMPTY_STATE, applyEvent } from './reducer';
 import {
   ROOT,
-  type BranchHandle,
   type BranchInfo,
-  type BranchStatus,
   type CollectionHost,
   type CollectionOptions,
   type History,
@@ -25,6 +23,13 @@ const defaultGenId = (): string =>
   globalThis.crypto?.randomUUID?.() ??
   `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
+function sameRules(a: Record<string, MergeRule>, b: Record<string, MergeRule>): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((k) => a[k] === b[k]);
+}
+
 /**
  * The store keeps an append-only event tree. History operations move the
  * current head through it, leaving every previously recorded path available.
@@ -36,6 +41,7 @@ export class Store implements CollectionHost {
   private preferred = new Map<Seq, Seq>();
   private snapshots = new Map<Seq, State>();
   private readonly listeners = new Set<() => void>();
+  private readonly historyListeners = new Set<() => void>();
 
   private readonly snapshotEvery: number;
   private readonly now: () => number;
@@ -44,10 +50,12 @@ export class Store implements CollectionHost {
 
   private head: Seq = ROOT;
   private current: State = EMPTY_STATE;
+  private _version = 0;
 
   private tx: string | null = null;
   private txNesting = 0;
   private pending = false;
+  private historyPending = false;
 
   readonly history: History;
   private readonly collections = new Map<string, Collection<any>>();
@@ -66,6 +74,7 @@ export class Store implements CollectionHost {
       append: (type, payload, parent, branchId, parentState, tx) =>
         this.append(type, payload, parent, branchId, parentState, tx),
       newId: () => this.newId(),
+      notifyHistory: () => this.notifyHistory(),
       createBranch: (parentId, base, baseState, name) =>
         this.createBranch(parentId, base, baseState, name),
       mergeBranch: (branch, mergeOpts) => this.mergeBranch(branch, mergeOpts),
@@ -88,6 +97,13 @@ export class Store implements CollectionHost {
       },
       log: () => this.events.slice(),
       tips: () => this.tips(),
+      version: () => this._version,
+      subscribe: (listener) => {
+        this.historyListeners.add(listener);
+        return () => {
+          this.historyListeners.delete(listener);
+        };
+      },
       branch: (name) => this.createBranch('main', this.head, this.current, name),
       branches: () => this.branchList.map((b) => b.info()),
       getBranch: (id) => this.branchMap.get(id),
@@ -116,7 +132,14 @@ export class Store implements CollectionHost {
 
   collection = <T extends { id: string }>(name: string, options?: CollectionOptions): Collection<T> => {
     if (options?.merge) {
-      this.collectionRules.set(name, options.merge);
+      const existing = this.collectionRules.get(name);
+      if (existing) {
+        if (!sameRules(existing, options.merge)) {
+          throw new Error(`trunkstate: conflicting merge rules for collection "${name}"`);
+        }
+      } else {
+        this.collectionRules.set(name, options.merge);
+      }
     }
     let c = this.collections.get(name);
     if (!c) {
@@ -141,6 +164,7 @@ export class Store implements CollectionHost {
       if (outer) {
         this.tx = null;
         if (this.pending) this.emit();
+        if (this.historyPending) this.emitHistory();
       }
     }
   };
@@ -164,6 +188,7 @@ export class Store implements CollectionHost {
     this.head = event.seq;
     this.current = nextState;
     this.notify();
+    this.notifyHistory();
     return event;
   };
 
@@ -195,6 +220,7 @@ export class Store implements CollectionHost {
 
     const nextState = applyEvent(parentState, event);
     this.maybeSnapshot(seq, nextState);
+    this._version++;
     return { event, nextState };
   }
 
@@ -211,6 +237,8 @@ export class Store implements CollectionHost {
     const branch = new Branch(this.bridge, info, baseState);
     this.branchList.push(branch);
     this.branchMap.set(id, branch);
+    this._version++;
+    this.notifyHistory();
     return branch;
   }
 
@@ -235,32 +263,48 @@ export class Store implements CollectionHost {
       onConflict: opts?.onConflict ?? this.defaultOnConflict,
     });
 
-    if (plan.events.length > 0) {
-      if (isMainParent) {
-        this.batch(() => {
-          for (const ev of plan.events) {
-            this.dispatch(ev.type, ev.payload);
-          }
-        });
-      } else {
+    if (isMainParent) {
+      this.batch(() => {
+        for (const ev of plan.events) {
+          this.dispatch(ev.type, ev.payload);
+        }
+        branch.setStatus('merged');
+        this._version++;
+        this.historyPending = true;
+      });
+    } else {
+      if (plan.events.length > 0) {
         const tx = this.genId();
         for (const ev of plan.events) {
           parentBranch!.appendDirect(ev.type, ev.payload, tx);
         }
       }
+      branch.setStatus('merged');
+      this._version++;
+      if (plan.events.length > 0) parentBranch!.emit();
+      this.notifyHistory();
     }
 
-    branch.setStatus('merged');
+    branch.emit();
     return { applied: plan.events.length, conflicts: plan.conflicts };
   }
 
   private discardBranch(branch: Branch): void {
-    for (const child of this.branchList) {
-      if (child.parent === branch.id && child.status() === 'open') {
-        this.discardBranch(child);
+    const discarded: Branch[] = [];
+    const collect = (b: Branch) => {
+      for (const child of this.branchList) {
+        if (child.parent === b.id && child.status() === 'open') {
+          collect(child);
+        }
       }
-    }
-    branch.setStatus('discarded');
+      b.setStatus('discarded');
+      discarded.push(b);
+    };
+    collect(branch);
+
+    this._version++;
+    for (const b of discarded) b.emit();
+    this.notifyHistory();
   }
 
   private findLca(a: Seq, b: Seq): Seq {
@@ -343,7 +387,9 @@ export class Store implements CollectionHost {
     if (seq === this.head) return;
     this.head = seq;
     this.current = this.stateAt(seq);
+    this._version++;
     this.notify();
+    this.notifyHistory();
   }
 
   private undo(): boolean {
@@ -468,7 +514,9 @@ export class Store implements CollectionHost {
 
     this.head = data.head;
     this.current = this.stateAt(this.head);
+    this._version++;
     this.notify();
+    this.notifyHistory();
   }
 
   private notify(): void {
@@ -476,9 +524,19 @@ export class Store implements CollectionHost {
     else this.emit();
   }
 
+  private notifyHistory(): void {
+    if (this.txNesting > 0) this.historyPending = true;
+    else this.emitHistory();
+  }
+
   private emit(): void {
     this.pending = false;
     for (const l of [...this.listeners]) l();
+  }
+
+  private emitHistory(): void {
+    this.historyPending = false;
+    for (const l of [...this.historyListeners]) l();
   }
 }
 

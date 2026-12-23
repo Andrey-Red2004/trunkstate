@@ -456,3 +456,108 @@ describe('export / import v2 and v1 compatibility', () => {
     expect(todos.get('keep')?.title).toBe('keep');
   });
 });
+
+describe('history.version, history.subscribe, branch.subscribe, and merge rules', () => {
+  it('increments history.version() and fires history.subscribe() on log, head, and branch changes', () => {
+    const { store, todos, history } = setup();
+    const v0 = history.version();
+    const hListener = vi.fn();
+    const sListener = vi.fn();
+    history.subscribe(hListener);
+    store.subscribe(sListener);
+
+    todos.insert({ id: 'a', title: 'a', done: false });
+    expect(history.version()).toBeGreaterThan(v0);
+    expect(hListener).toHaveBeenCalledTimes(1);
+    expect(sListener).toHaveBeenCalledTimes(1);
+
+    const stateBeforeBranch = store.getState();
+    const b = history.branch('feat');
+    expect(history.version()).toBeGreaterThan(v0 + 1);
+    expect(hListener).toHaveBeenCalledTimes(2);
+    // store.subscribe does NOT fire on branch creation and getState() keeps identity
+    expect(sListener).toHaveBeenCalledTimes(1);
+    expect(store.getState()).toBe(stateBeforeBranch);
+
+    const bListener = vi.fn();
+    b.subscribe(bListener);
+    b.collection<Todo>('todos').update('a', { title: 'b' });
+    expect(hListener).toHaveBeenCalledTimes(3);
+    expect(bListener).toHaveBeenCalledTimes(1);
+    expect(sListener).toHaveBeenCalledTimes(1);
+
+    b.discard();
+    expect(hListener).toHaveBeenCalledTimes(4);
+    expect(bListener).toHaveBeenCalledTimes(2);
+    expect(sListener).toHaveBeenCalledTimes(1);
+  });
+
+  it('updates branch status BEFORE notifying listeners on merge and discard (single notification per channel)', () => {
+    const { store, todos, history } = setup();
+    todos.insert({ id: 'a', title: 'init', done: false });
+
+    const b = history.branch('feat');
+    b.collection<Todo>('todos').update('a', { title: 'updated' });
+
+    const seenInStore: string[] = [];
+    const seenInHistory: string[] = [];
+    const seenInBranch: string[] = [];
+
+    store.subscribe(() => {
+      seenInStore.push(history.branches().find((x) => x.id === b.id)!.status);
+    });
+    history.subscribe(() => {
+      seenInHistory.push(history.branches().find((x) => x.id === b.id)!.status);
+    });
+    b.subscribe(() => {
+      seenInBranch.push(b.status());
+    });
+
+    b.merge();
+    expect(seenInStore).toEqual(['merged']);
+    expect(seenInHistory).toEqual(['merged']);
+    expect(seenInBranch).toEqual(['merged']);
+
+    // Discard with child branch: single notification per channel, statuses already updated
+    const p = history.branch('p');
+    const c = p.branch('c');
+    const pHist: string[] = [];
+    const pSeen: string[] = [];
+    const cSeen: string[] = [];
+    history.subscribe(() => {
+      const pStatus = history.branches().find((x) => x.id === p.id)!.status;
+      const cStatus = history.branches().find((x) => x.id === c.id)!.status;
+      pHist.push(`${pStatus},${cStatus}`);
+    });
+    p.subscribe(() => pSeen.push(p.status()));
+    c.subscribe(() => cSeen.push(c.status()));
+
+    p.discard();
+    expect(pHist).toEqual(['discarded,discarded']);
+    expect(pSeen).toEqual(['discarded']);
+    expect(cSeen).toEqual(['discarded']);
+  });
+
+  it('registers merge rules if collection was first accessed without options, and throws on conflicting rules', () => {
+    const s1 = setup();
+    s1.store.collection<Todo>('items'); // first without options
+    s1.store.collection<Todo>('items', { merge: { done: 'or' } }); // then with rules
+
+    s1.store.collection<Todo>('items').insert({ id: '1', title: 't', done: false });
+    const b = s1.history.branch('b');
+    b.collection<Todo>('items').update('1', { done: true });
+    s1.store.collection<Todo>('items').update('1', { done: false });
+
+    const res = b.merge();
+    expect(s1.store.collection<Todo>('items').get('1')?.done).toBe(true);
+    expect(res.conflicts[0]?.resolution).toBe('or');
+
+    // Same rules again -> OK
+    expect(() => s1.store.collection<Todo>('items', { merge: { done: 'or' } })).not.toThrow();
+
+    // Conflicting rules -> throws
+    expect(() =>
+      s1.store.collection<Todo>('items', { merge: { done: 'last-write-wins' } }),
+    ).toThrow(/conflicting merge rules/i);
+  });
+});

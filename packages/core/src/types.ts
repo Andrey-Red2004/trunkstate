@@ -84,6 +84,8 @@ export interface History {
   stateAt(seq: Seq): State;
   log(): readonly TrunkEvent[];
   tips(): TipInfo[];
+  version(): number;
+  subscribe(listener: () => void): () => void;
   branch(name?: string): BranchHandle;
   branches(): BranchInfo[];
   getBranch(id: string): BranchHandle | undefined;
@@ -101,6 +103,7 @@ export interface BranchHandle {
   head(): Seq;
   status(): BranchStatus;
   getState(): State;
+  subscribe(listener: () => void): () => void;
   collection<T extends { id: string }>(
     name: string,
   ): {

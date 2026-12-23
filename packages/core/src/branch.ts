@@ -21,6 +21,7 @@ export interface BranchStoreBridge {
     tx?: string,
   ): { event: TrunkEvent; nextState: State };
   newId(): string;
+  notifyHistory(): void;
   createBranch(parentId: string, base: Seq, baseState: State, name?: string): Branch;
   mergeBranch(branch: Branch, opts?: MergeOptions): MergeResult;
   discardBranch(branch: Branch): void;
@@ -41,6 +42,7 @@ export class Branch implements BranchHandle, CollectionHost {
   private _status: BranchStatus;
   private readonly bridge: BranchStoreBridge;
   private readonly collections = new Map<string, Collection<any>>();
+  private readonly listeners = new Set<() => void>();
 
   constructor(
     bridge: BranchStoreBridge,
@@ -61,6 +63,18 @@ export class Branch implements BranchHandle, CollectionHost {
   status = (): BranchStatus => this._status;
   getState = (): State => this._current;
   newId = (): string => this.bridge.newId();
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  /** @internal */
+  emit(): void {
+    for (const l of [...this.listeners]) l();
+  }
 
   info(): BranchInfo {
     return {
@@ -101,7 +115,10 @@ export class Branch implements BranchHandle, CollectionHost {
 
   dispatch = (type: string, payload: unknown): TrunkEvent => {
     this.assertOpen('write');
-    return this.appendDirect(type, payload);
+    const event = this.appendDirect(type, payload);
+    this.emit();
+    this.bridge.notifyHistory();
+    return event;
   };
 
   collection = <T extends { id: string }>(name: string): Collection<T> => {
