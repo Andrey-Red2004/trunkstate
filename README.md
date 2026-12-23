@@ -1,10 +1,11 @@
 # trunkstate
 
-State as a **branching event log**. Undo/redo, time travel and (soon) optimistic
-rollback and offline sync come from the data model instead of add-on libraries.
+State as a **branching event log**. Undo/redo, time travel, named branches with
+three-way field-level merge, and React bindings come from the data model instead
+of add-on libraries.
 
-> Status: **phase (a)** — log + derived state + undo/redo/time travel. Named
-> branches & merge (b), React binding (c), persistence & sync (d) and the demo (e) come next.
+> Status: **phase (c)** — core log + branches & merge (`trunkstate`) and React
+> bindings (`trunkstate-react`). Persistence & sync (d) and the demo (e) come next.
 
 ## Quick look
 
@@ -13,7 +14,7 @@ import { createStore } from 'trunkstate';
 
 const store = createStore();
 const todos = store.collection<{ id: string; title: string; done: boolean }>('todos', {
-  merge: { title: 'last-write-wins', done: 'or' }, // stored now, enforced in phase (b)
+  merge: { title: 'last-write-wins', done: 'or' },
 });
 
 const addTwo = store.action('addTwo', () => {      // one undo step
@@ -25,7 +26,7 @@ addTwo();
 store.history.undo();                 // both gone
 store.history.redo();                 // both back
 store.history.stateAt(1);             // read-only time travel
-store.history.export();               // JSON to reproduce a bug
+store.history.export();               // JSON (version 2) to reproduce a bug
 ```
 
 ## Model
@@ -39,11 +40,52 @@ store.history.export();               // JSON to reproduce a bug
 - `store.batch` / `store.action` group events (`tx`) into a single undo step
   and a single notification.
 
-## Known limits (phase a)
+## Branches and merge
 
-- `batch` does not roll back if the function throws (branches will solve this in b).
-- `merge` rules are declared but not used yet.
-- The head is local state; it travels in `export()` but is not a log event.
+A branch is a **named lane** in the same global event tree (`branchId`), not a
+copied store. Reads and writes on a branch are isolated from `main` and from
+other branches until merged or discarded.
+
+```ts
+const draft = store.history.branch('edit-todo');
+const dtodos = draft.collection<Todo>('todos'); // inherits merge rules from store
+dtodos.update('a', { title: 'Updated in draft' }); // main does not see this
+
+const { applied, conflicts } = draft.merge(); // single undoable step on main
+// or: draft.discard(); // marks discarded; events stay in the append-only log
+```
+
+- **Nested branches**: `draft.branch('sub')` creates a child branch that merges into `draft` (and `draft` into `main`). Discarding a parent branch discards its open children.
+- **Lifecycle**: branches are `open`, `merged`, or `discarded`. Writing, branching, or merging a non-open branch throws. Branches do not have their own `undo`/`redo`.
+- **Three-way field-level merge (`planMerge`)**: computes LCA using event depths and replays branch events (`LCA → head`) over the target state.
+  - Field touched only by the branch: applied if different from target.
+  - Field touched by both: resolved via collection `merge` rules (`'last-write-wins'`, `'or'`, `'sum'` via deltas) or `onConflict` (`'last-write-wins'` default, or `'error'`, which throws `MergeConflictError` atomically without mutating target).
+  - Whole-document conflicts (`update-vs-remove`, `remove-vs-update`): most recent `(ts, seq)` wins; a winning update after a remove re-inserts the document.
+- **Notifications**: `store.subscribe` fires only on `main` changes; `history.subscribe` fires on any `history.version()` increment (log, head, or branch lifecycle); `branch.subscribe` fires on that branch's state or status changes.
+
+## React (`trunkstate-react`)
+
+```tsx
+import { TrunkProvider, useCollection, useHistory, useBranch } from 'trunkstate-react';
+
+function App() {
+  return (
+    <TrunkProvider store={store}>
+      <TodoList />
+    </TrunkProvider>
+  );
+}
+```
+
+- `useStore()`: returns the `Store` from `<TrunkProvider>` (throws if missing).
+- `useCollection<T>(name)`: subscribes via `useSyncExternalStore` to `store.getState()[name]`. Components only re-render when their own collection changes; `items` keeps referential identity until changed.
+- `useHistory()`: subscribes to `history.subscribe` keyed by `history.version()`. Exposes `{ undo, redo, canUndo, canRedo, head, tips, branches, checkout, stateAt }` with stable action identities.
+- `useBranch()`: manages an optional draft branch (`begin(name?)`, `merge(opts?)`, `discard()`, `branch`, `status`, `collection(name)`). Subscribes via `branch.subscribe`, automatically discards open branches on unmount, and is compatible with `React.StrictMode` and SSR.
+
+## Known limits
+
+- `batch` does not roll back if the callback throws (use branches for isolated, discardable edits).
+- Persistence (IndexedDB) and offline sync are not implemented yet (planned for phase d).
 
 ## Develop
 
