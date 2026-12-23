@@ -43,6 +43,24 @@ interface OursDocTrack {
 const isNewer = (a: Stamp, b: Stamp): boolean =>
   a.ts > b.ts || (a.ts === b.ts && a.seq > b.seq);
 
+const hasOwn = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
+
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    const arrB = b as unknown[];
+    if (a.length !== arrB.length) return false;
+    return a.every((v, i) => deepEqual(v, arrB[i]));
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  if (keysA.length !== Object.keys(objB).length) return false;
+  return keysA.every((k) => hasOwn(objB, k) && deepEqual(objA[k], objB[k]));
+}
+
 const docKey = (collection: string, id: string): string => `${collection}\0${id}`;
 
 function getOrCreateTrack(map: Map<string, OursDocTrack>, key: string): OursDocTrack {
@@ -127,20 +145,24 @@ export function planMerge(input: PlanMergeInput): PlanMergeOutput {
       if (field === 'id') continue;
       const oursTouch = track?.touchedFields.get(field);
       const curVal = curDoc[field];
+      const rule = colRules?.[field];
 
       if (!oursTouch) {
-        if (!Object.is(curVal, theirVal)) {
+        if (!deepEqual(curVal, theirVal)) {
           resolvedPatch[field] = theirVal;
           hasChanges = true;
         }
         continue;
       }
 
-      const rule = colRules?.[field];
+      if (rule !== 'sum' && deepEqual(curVal, theirVal)) {
+        continue;
+      }
+
       if (rule === 'or') {
         const val = Boolean(curVal) || Boolean(theirVal);
         conflicts.push({ collection, id, field, kind: 'field', resolution: 'or' });
-        if (!Object.is(curVal, val)) {
+        if (!deepEqual(curVal, val)) {
           resolvedPatch[field] = val;
           hasChanges = true;
         }
@@ -162,7 +184,7 @@ export function planMerge(input: PlanMergeInput): PlanMergeOutput {
           kind: 'field',
           resolution: theirsWins ? 'theirs' : 'ours',
         });
-        if (theirsWins && !Object.is(curVal, theirVal)) {
+        if (theirsWins && !deepEqual(curVal, theirVal)) {
           resolvedPatch[field] = theirVal;
           hasChanges = true;
         }
@@ -201,16 +223,28 @@ export function planMerge(input: PlanMergeInput): PlanMergeOutput {
     if (op === 'remove') {
       if (!curDoc) continue;
       if (track?.latestWrite) {
-        const theirsWins = isNewer({ ts: e.ts, seq: e.seq }, track.latestWrite);
-        conflicts.push({
-          collection,
-          id,
-          field: null,
-          kind: 'remove-vs-update',
-          resolution: theirsWins ? 'theirs' : 'ours',
-        });
-        if (theirsWins) {
-          emit(`${collection}/remove`, { id }, e.ts, e.seq);
+        if (onConflict === 'error') {
+          const conflict: MergeConflict = {
+            collection,
+            id,
+            field: null,
+            kind: 'remove-vs-update',
+            resolution: 'unresolved',
+          };
+          conflicts.push(conflict);
+          unresolved.push(conflict);
+        } else {
+          const theirsWins = isNewer({ ts: e.ts, seq: e.seq }, track.latestWrite);
+          conflicts.push({
+            collection,
+            id,
+            field: null,
+            kind: 'remove-vs-update',
+            resolution: theirsWins ? 'theirs' : 'ours',
+          });
+          if (theirsWins) {
+            emit(`${collection}/remove`, { id }, e.ts, e.seq);
+          }
         }
       } else {
         emit(`${collection}/remove`, { id }, e.ts, e.seq);
@@ -218,17 +252,29 @@ export function planMerge(input: PlanMergeInput): PlanMergeOutput {
     } else if (op === 'update' && p.patch) {
       if (!curDoc) {
         if (track?.removed) {
-          const theirsWins = isNewer({ ts: e.ts, seq: e.seq }, track.removed);
-          conflicts.push({
-            collection,
-            id,
-            field: null,
-            kind: 'update-vs-remove',
-            resolution: theirsWins ? 'theirs' : 'ours',
-          });
-          if (theirsWins && nextTheirsDoc) {
-            emit(`${collection}/insert`, { id, doc: nextTheirsDoc }, e.ts, e.seq);
-            track.removed = null;
+          if (onConflict === 'error') {
+            const conflict: MergeConflict = {
+              collection,
+              id,
+              field: null,
+              kind: 'update-vs-remove',
+              resolution: 'unresolved',
+            };
+            conflicts.push(conflict);
+            unresolved.push(conflict);
+          } else {
+            const theirsWins = isNewer({ ts: e.ts, seq: e.seq }, track.removed);
+            conflicts.push({
+              collection,
+              id,
+              field: null,
+              kind: 'update-vs-remove',
+              resolution: theirsWins ? 'theirs' : 'ours',
+            });
+            if (theirsWins && nextTheirsDoc) {
+              emit(`${collection}/insert`, { id, doc: nextTheirsDoc }, e.ts, e.seq);
+              track.removed = null;
+            }
           }
         }
         continue;

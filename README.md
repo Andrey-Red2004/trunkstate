@@ -59,8 +59,9 @@ const { applied, conflicts } = draft.merge(); // single undoable step on main
 - **Lifecycle**: branches are `open`, `merged`, or `discarded`. Writing, branching, or merging a non-open branch throws. Branches do not have their own `undo`/`redo`.
 - **Three-way field-level merge (`planMerge`)**: computes LCA using event depths and replays branch events (`LCA → head`) over the target state.
   - Field touched only by the branch: applied if different from target.
-  - Field touched by both: resolved via collection `merge` rules (`'last-write-wins'`, `'or'`, `'sum'` via deltas) or `onConflict` (`'last-write-wins'` default, or `'error'`, which throws `MergeConflictError` atomically without mutating target).
-  - Whole-document conflicts (`update-vs-remove`, `remove-vs-update`): most recent `(ts, seq)` wins; a winning update after a remove re-inserts the document.
+  - Field touched by both with equal values (deep equality for arrays/objects): not a conflict (except `'sum'`, which always adds deltas).
+  - Field touched by both with different values: resolved via collection `merge` rules (`'last-write-wins'`, `'or'`, `'sum'` via deltas) or `onConflict` (`'last-write-wins'` default, or `'error'`, which throws `MergeConflictError` atomically without mutating target).
+  - Whole-document conflicts (`update-vs-remove`, `remove-vs-update`): under `'error'`, throws `MergeConflictError` atomically; under `'last-write-wins'`, most recent `(ts, seq)` wins (a winning update after a remove re-inserts the document).
 - **Notifications**: `store.subscribe` fires only on `main` changes; `history.subscribe` fires on any `history.version()` increment (log, head, or branch lifecycle); `branch.subscribe` fires on that branch's state or status changes.
 
 ## React (`trunkstate-react`)
