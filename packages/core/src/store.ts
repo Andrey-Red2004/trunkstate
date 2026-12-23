@@ -1,9 +1,19 @@
+import { Branch, type BranchStoreBridge } from './branch';
 import { createCollection, type Collection } from './collection';
+import { planMerge } from './merge';
 import { EMPTY_STATE, applyEvent } from './reducer';
 import {
   ROOT,
+  type BranchHandle,
+  type BranchInfo,
+  type BranchStatus,
+  type CollectionHost,
   type CollectionOptions,
   type History,
+  type MergeOptions,
+  type MergeResult,
+  type MergeRule,
+  type OnConflict,
   type Seq,
   type State,
   type StoreOptions,
@@ -19,7 +29,7 @@ const defaultGenId = (): string =>
  * The store keeps an append-only event tree. History operations move the
  * current head through it, leaving every previously recorded path available.
  */
-export class Store {
+export class Store implements CollectionHost {
   private readonly events: TrunkEvent[] = [];
   private depth: number[] = [0];
   private children = new Map<Seq, Seq[]>();
@@ -30,6 +40,7 @@ export class Store {
   private readonly snapshotEvery: number;
   private readonly now: () => number;
   private readonly genId: () => string;
+  private readonly defaultOnConflict: OnConflict;
 
   private head: Seq = ROOT;
   private current: State = EMPTY_STATE;
@@ -40,11 +51,26 @@ export class Store {
 
   readonly history: History;
   private readonly collections = new Map<string, Collection<any>>();
+  private readonly collectionRules = new Map<string, Record<string, MergeRule>>();
+  private readonly branchList: Branch[] = [];
+  private readonly branchMap = new Map<string, Branch>();
+  private readonly bridge: BranchStoreBridge;
 
   constructor(opts: StoreOptions = {}) {
     this.snapshotEvery = Math.max(1, opts.snapshotEvery ?? 100);
     this.now = opts.now ?? Date.now;
     this.genId = opts.genId ?? defaultGenId;
+    this.defaultOnConflict = opts.onConflict ?? 'last-write-wins';
+
+    this.bridge = {
+      append: (type, payload, parent, branchId, parentState, tx) =>
+        this.append(type, payload, parent, branchId, parentState, tx),
+      newId: () => this.newId(),
+      createBranch: (parentId, base, baseState, name) =>
+        this.createBranch(parentId, base, baseState, name),
+      mergeBranch: (branch, mergeOpts) => this.mergeBranch(branch, mergeOpts),
+      discardBranch: (branch) => this.discardBranch(branch),
+    };
 
     this.history = {
       undo: () => this.undo(),
@@ -62,7 +88,16 @@ export class Store {
       },
       log: () => this.events.slice(),
       tips: () => this.tips(),
-      export: () => JSON.stringify({ version: 1, head: this.head, events: this.events }),
+      branch: (name) => this.createBranch('main', this.head, this.current, name),
+      branches: () => this.branchList.map((b) => b.info()),
+      getBranch: (id) => this.branchMap.get(id),
+      export: () =>
+        JSON.stringify({
+          version: 2,
+          head: this.head,
+          events: this.events,
+          branches: this.branchList.map((b) => b.info()),
+        }),
       import: (json) => this.importLog(json),
       stats: () => ({ events: this.events.length, snapshots: this.snapshots.size }),
     };
@@ -80,6 +115,9 @@ export class Store {
   newId = (): string => this.genId();
 
   collection = <T extends { id: string }>(name: string, options?: CollectionOptions): Collection<T> => {
+    if (options?.merge) {
+      this.collectionRules.set(name, options.merge);
+    }
     let c = this.collections.get(name);
     if (!c) {
       c = createCollection<T>(this, name, options);
@@ -114,6 +152,29 @@ export class Store {
   };
 
   dispatch = (type: string, payload: unknown): TrunkEvent => {
+    const { event, nextState } = this.append(
+      type,
+      payload,
+      this.head,
+      'main',
+      this.current,
+      this.tx ?? undefined,
+    );
+    this.preferred.set(event.parent, event.seq);
+    this.head = event.seq;
+    this.current = nextState;
+    this.notify();
+    return event;
+  };
+
+  private append(
+    type: string,
+    payload: unknown,
+    parent: Seq,
+    branchId: string,
+    parentState: State,
+    tx?: string,
+  ): { event: TrunkEvent; nextState: State } {
     const seq = this.events.length + 1;
     const event: TrunkEvent = Object.freeze({
       seq,
@@ -121,32 +182,130 @@ export class Store {
       ts: this.now(),
       type,
       payload,
-      parent: this.head,
-      branchId: 'main',
-      ...(this.tx ? { tx: this.tx } : {}),
+      parent,
+      branchId,
+      ...(tx ? { tx } : {}),
     });
 
     this.events.push(event);
-    this.depth[seq] = this.depth[event.parent] + 1;
-    const siblings = this.children.get(event.parent);
+    this.depth[seq] = this.depth[parent] + 1;
+    const siblings = this.children.get(parent);
     if (siblings) siblings.push(seq);
-    else this.children.set(event.parent, [seq]);
-    this.preferred.set(event.parent, seq);
+    else this.children.set(parent, [seq]);
 
-    const next = applyEvent(this.current, event);
-    this.maybeSnapshot(seq, next);
-    this.head = seq;
-    this.current = next;
-    this.notify();
-    return event;
-  };
+    const nextState = applyEvent(parentState, event);
+    this.maybeSnapshot(seq, nextState);
+    return { event, nextState };
+  }
+
+  private createBranch(parentId: string, base: Seq, baseState: State, name?: string): Branch {
+    const id = this.genId();
+    const info: BranchInfo = {
+      id,
+      name: name ?? id,
+      base,
+      head: base,
+      parent: parentId,
+      status: 'open',
+    };
+    const branch = new Branch(this.bridge, info, baseState);
+    this.branchList.push(branch);
+    this.branchMap.set(id, branch);
+    return branch;
+  }
+
+  private mergeBranch(branch: Branch, opts?: MergeOptions): MergeResult {
+    const isMainParent = branch.parent === 'main';
+    const parentBranch = isMainParent ? undefined : this.branchMap.get(branch.parent);
+    if (!isMainParent && (!parentBranch || parentBranch.status() !== 'open')) {
+      throw new Error(`trunkstate: cannot merge branch "${branch.name}" because its parent is not open`);
+    }
+
+    const targetHead = isMainParent ? this.head : parentBranch!.head();
+    const lca = this.findLca(targetHead, branch.head());
+    const base = this.stateAt(lca);
+    const ours = this.pathBetween(lca, targetHead);
+    const theirs = this.pathBetween(lca, branch.head());
+
+    const plan = planMerge({
+      base,
+      ours,
+      theirs,
+      rules: (collection) => this.collectionRules.get(collection),
+      onConflict: opts?.onConflict ?? this.defaultOnConflict,
+    });
+
+    if (plan.events.length > 0) {
+      if (isMainParent) {
+        this.batch(() => {
+          for (const ev of plan.events) {
+            this.dispatch(ev.type, ev.payload);
+          }
+        });
+      } else {
+        const tx = this.genId();
+        for (const ev of plan.events) {
+          parentBranch!.appendDirect(ev.type, ev.payload, tx);
+        }
+      }
+    }
+
+    branch.setStatus('merged');
+    return { applied: plan.events.length, conflicts: plan.conflicts };
+  }
+
+  private discardBranch(branch: Branch): void {
+    for (const child of this.branchList) {
+      if (child.parent === branch.id && child.status() === 'open') {
+        this.discardBranch(child);
+      }
+    }
+    branch.setStatus('discarded');
+  }
+
+  private findLca(a: Seq, b: Seq): Seq {
+    let x = a;
+    let y = b;
+    while (this.depth[x] > this.depth[y]) x = this.event(x).parent;
+    while (this.depth[y] > this.depth[x]) y = this.event(y).parent;
+    while (x !== y) {
+      x = this.event(x).parent;
+      y = this.event(y).parent;
+    }
+    return x;
+  }
+
+  private pathBetween(ancestor: Seq, desc: Seq): TrunkEvent[] {
+    const path: TrunkEvent[] = [];
+    let cur = desc;
+    while (cur !== ancestor) {
+      const e = this.event(cur);
+      path.push(e);
+      cur = e.parent;
+    }
+    path.reverse();
+    return path;
+  }
 
   private event(seq: Seq): TrunkEvent {
     return this.events[seq - 1];
   }
 
   private nextOf(seq: Seq): Seq | undefined {
-    return this.preferred.get(seq) ?? this.children.get(seq)?.at(-1);
+    const lane = seq === ROOT ? 'main' : this.event(seq).branchId;
+    const pref = this.preferred.get(seq);
+    if (pref !== undefined) {
+      const b = this.event(pref).branchId;
+      if (b === 'main' || b === lane) return pref;
+    }
+    const kids = this.children.get(seq);
+    if (!kids) return undefined;
+    for (let i = kids.length - 1; i >= 0; i--) {
+      const child = kids[i];
+      const b = this.event(child).branchId;
+      if (b === 'main' || b === lane) return child;
+    }
+    return undefined;
   }
 
   private assertSeq(seq: Seq): void {
@@ -193,7 +352,9 @@ export class Store {
     let node = this.head;
     do {
       const e = this.event(node);
-      this.preferred.set(e.parent, node);
+      if (e.branchId === 'main') {
+        this.preferred.set(e.parent, node);
+      }
       node = e.parent;
     } while (tx !== undefined && node !== ROOT && this.event(node).tx === tx);
     this.moveTo(node);
@@ -214,15 +375,28 @@ export class Store {
   }
 
   private tips(): TipInfo[] {
-    if (this.events.length === 0) return [{ seq: ROOT, depth: 0 }];
-    return this.events
-      .filter((e) => !this.children.has(e.seq))
+    const mainEvents = this.events.filter((e) => e.branchId === 'main');
+    if (mainEvents.length === 0) return [{ seq: ROOT, depth: 0 }];
+    return mainEvents
+      .filter((e) => {
+        const kids = this.children.get(e.seq);
+        return !kids || !kids.some((k) => this.event(k).branchId === 'main');
+      })
       .map((e) => ({ seq: e.seq, depth: this.depth[e.seq] }));
   }
 
   private importLog(json: string): void {
-    const data = JSON.parse(json) as { version?: number; head?: Seq; events?: TrunkEvent[] };
-    if (data.version !== 1 || !Array.isArray(data.events) || typeof data.head !== 'number') {
+    const data = JSON.parse(json) as {
+      version?: number;
+      head?: Seq;
+      events?: TrunkEvent[];
+      branches?: BranchInfo[];
+    };
+    if (
+      (data.version !== 1 && data.version !== 2) ||
+      !Array.isArray(data.events) ||
+      typeof data.head !== 'number'
+    ) {
       throw new Error('trunkstate: unsupported or malformed log');
     }
     const events = data.events;
@@ -235,11 +409,48 @@ export class Store {
       throw new Error('trunkstate: head is out of range');
     }
 
+    const incomingBranches: BranchInfo[] = [];
+    if (data.version === 2) {
+      if (!Array.isArray(data.branches)) {
+        throw new Error('trunkstate: malformed log branches');
+      }
+      const ids = new Set<string>(['main']);
+      for (const b of data.branches) {
+        if (
+          typeof b?.id !== 'string' ||
+          !b.id ||
+          b.id === 'main' ||
+          ids.has(b.id) ||
+          typeof b.name !== 'string' ||
+          !Number.isInteger(b.base) ||
+          b.base < 0 ||
+          b.base > events.length ||
+          !Number.isInteger(b.head) ||
+          b.head < 0 ||
+          b.head > events.length ||
+          (b.status !== 'open' && b.status !== 'merged' && b.status !== 'discarded') ||
+          typeof b.parent !== 'string'
+        ) {
+          throw new Error('trunkstate: malformed branch entry');
+        }
+        ids.add(b.id);
+        incomingBranches.push(b);
+      }
+      for (const b of incomingBranches) {
+        if (!ids.has(b.parent)) {
+          throw new Error(`trunkstate: branch "${b.id}" references missing parent "${b.parent}"`);
+        }
+      }
+    }
+
     this.events.length = 0;
     this.depth = [0];
     this.children = new Map();
     this.preferred = new Map();
     this.snapshots = new Map();
+    this.branchList.length = 0;
+    this.branchMap.clear();
+
     for (const raw of events) {
       const e = Object.freeze({ ...raw });
       this.events.push(e);
@@ -248,6 +459,13 @@ export class Store {
       if (sib) sib.push(e.seq);
       else this.children.set(e.parent, [e.seq]);
     }
+
+    for (const b of incomingBranches) {
+      const branch = new Branch(this.bridge, { ...b }, this.stateAt(b.head));
+      this.branchList.push(branch);
+      this.branchMap.set(b.id, branch);
+    }
+
     this.head = data.head;
     this.current = this.stateAt(this.head);
     this.notify();

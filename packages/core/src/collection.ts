@@ -1,5 +1,4 @@
-import type { Store } from './store';
-import type { CollectionOptions } from './types';
+import type { CollectionHost, CollectionOptions } from './types';
 
 /** A named group of documents managed by the store. */
 export interface Collection<T extends { id: string }> {
@@ -16,7 +15,7 @@ export interface Collection<T extends { id: string }> {
 const EMPTY: Readonly<Record<string, never>> = Object.freeze({});
 
 export function createCollection<T extends { id: string }>(
-  store: Store,
+  host: CollectionHost,
   name: string,
   options: CollectionOptions = {},
 ): Collection<T> {
@@ -24,7 +23,7 @@ export function createCollection<T extends { id: string }>(
     throw new Error(`trunkstate: invalid collection name "${name}" (must be non-empty and contain no "/")`);
   }
 
-  const docs = () => (store.getState()[name] ?? EMPTY) as Readonly<Record<string, T>>;
+  const docs = () => (host.getState()[name] ?? EMPTY) as Readonly<Record<string, T>>;
   const exists = (id: string) => Object.prototype.hasOwnProperty.call(docs(), id);
   const assertExists = (id: string) => {
     if (!exists(id)) throw new Error(`trunkstate: ${name}/${id} does not exist`);
@@ -37,17 +36,17 @@ export function createCollection<T extends { id: string }>(
     name,
     options,
     insert(doc) {
-      const id = doc.id ?? store.newId();
-      store.dispatch(`${name}/insert`, { id, doc: { ...doc, id } });
+      const id = doc.id ?? host.newId();
+      host.dispatch(`${name}/insert`, { id, doc: { ...doc, id } });
       return id;
     },
     update(id, patch) {
       assertExists(id);
-      store.dispatch(`${name}/update`, { id, patch });
+      host.dispatch(`${name}/update`, { id, patch });
     },
     remove(id) {
       assertExists(id);
-      store.dispatch(`${name}/remove`, { id });
+      host.dispatch(`${name}/remove`, { id });
     },
     get: (id) => (exists(id) ? docs()[id] : undefined),
     all() {
