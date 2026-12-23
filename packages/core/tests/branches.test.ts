@@ -560,4 +560,93 @@ describe('history.version, history.subscribe, branch.subscribe, and merge rules'
       s1.store.collection<Todo>('items', { merge: { done: 'last-write-wins' } }),
     ).toThrow(/conflicting merge rules/i);
   });
+
+  it('treats identical values (including arrays/objects) on both sides as non-conflicting except for sum', () => {
+    type Rich = { id: string; tags: string[]; meta: { a: number }; count: number };
+    let idSeq = 0;
+    let clock = 0;
+    const store = createStore({
+      genId: () => `id${++idSeq}`,
+      now: () => ++clock,
+      onConflict: 'error',
+    });
+    const col = store.collection<Rich>('rich', { merge: { count: 'sum' } });
+    col.insert({ id: '1', tags: ['x'], meta: { a: 1 }, count: 0 });
+
+    const b = store.history.branch('b');
+    const bcol = b.collection<Rich>('rich');
+    // Both sides write equal array/object values -> NOT a conflict even with onConflict: 'error'
+    col.update('1', { tags: ['a', 'b'], meta: { a: 2 }, count: 1 });
+    bcol.update('1', { tags: ['a', 'b'], meta: { a: 2 }, count: 1 });
+
+    const res = b.merge();
+    expect(res.conflicts).toEqual([
+      { collection: 'rich', id: '1', field: 'count', kind: 'field', resolution: 'sum' },
+    ]);
+    expect(res.applied).toBe(1);
+    expect(col.get('1')).toEqual({ id: '1', tags: ['a', 'b'], meta: { a: 2 }, count: 2 });
+  });
+
+  it('throws MergeConflictError on update-vs-remove and remove-vs-update when onConflict is error', () => {
+    // 1. update-vs-remove
+    const s1 = setup({ onConflict: 'error' });
+    s1.todos.insert({ id: 'a', title: 'base', done: false });
+    const b1 = s1.history.branch('b1');
+    s1.todos.remove('a');
+    b1.collection<Todo>('todos').update('a', { title: 'revive' });
+
+    const head1 = s1.history.head();
+    expect(() => b1.merge()).toThrow(MergeConflictError);
+    expect(s1.history.head()).toBe(head1);
+    expect(s1.todos.get('a')).toBeUndefined();
+    expect(b1.status()).toBe('open');
+
+    // 2. remove-vs-update
+    const s2 = setup({ onConflict: 'error' });
+    s2.todos.insert({ id: 'a', title: 'base', done: false });
+    const b2 = s2.history.branch('b2');
+    s2.todos.update('a', { title: 'keep' });
+    b2.collection<Todo>('todos').remove('a');
+
+    const head2 = s2.history.head();
+    let err2: unknown;
+    try {
+      b2.merge();
+    } catch (e) {
+      err2 = e;
+    }
+    expect(err2).toBeInstanceOf(MergeConflictError);
+    expect((err2 as MergeConflictError).conflicts).toEqual([
+      { collection: 'todos', id: 'a', field: null, kind: 'remove-vs-update', resolution: 'unresolved' },
+    ]);
+    expect(s2.history.head()).toBe(head2);
+    expect(s2.todos.get('a')?.title).toBe('keep');
+    expect(b2.status()).toBe('open');
+  });
+
+  it('rejects self-referential and cyclic branch parents in importLog without mutating state', () => {
+    const { todos, history } = setup();
+    todos.insert({ id: 'keep', title: 'keep', done: false });
+
+    const selfRef = JSON.stringify({
+      version: 2,
+      head: 0,
+      events: [],
+      branches: [{ id: 'b1', name: 'b1', base: 0, head: 0, parent: 'b1', status: 'open' }],
+    });
+    expect(() => history.import(selfRef)).toThrow(/parent/);
+    expect(todos.get('keep')?.title).toBe('keep');
+
+    const cycle = JSON.stringify({
+      version: 2,
+      head: 0,
+      events: [],
+      branches: [
+        { id: 'b1', name: 'b1', base: 0, head: 0, parent: 'b2', status: 'open' },
+        { id: 'b2', name: 'b2', base: 0, head: 0, parent: 'b1', status: 'open' },
+      ],
+    });
+    expect(() => history.import(cycle)).toThrow(/parent/);
+    expect(todos.get('keep')?.title).toBe('keep');
+  });
 });
