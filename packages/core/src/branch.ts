@@ -22,6 +22,7 @@ export interface BranchStoreBridge {
   ): { event: TrunkEvent; nextState: State };
   newId(): string;
   notifyHistory(): void;
+  assertCanWriteBranch(type: string, payload: unknown): void;
   createBranch(parentId: string, base: Seq, baseState: State, name?: string): Branch;
   mergeBranch(branch: Branch, opts?: MergeOptions): MergeResult;
   discardBranch(branch: Branch): void;
@@ -115,6 +116,7 @@ export class Branch implements BranchHandle, CollectionHost {
 
   dispatch = (type: string, payload: unknown): TrunkEvent => {
     this.assertOpen('write');
+    this.bridge.assertCanWriteBranch(type, payload);
     const event = this.appendDirect(type, payload);
     this.emit();
     this.bridge.notifyHistory();

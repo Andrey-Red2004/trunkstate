@@ -1,7 +1,7 @@
 import { Branch, type BranchStoreBridge } from './branch';
 import { createCollection, type Collection } from './collection';
 import { planMerge } from './merge';
-import { EMPTY_STATE, applyEvent } from './reducer';
+import { EMPTY_STATE, applyEvent, splitType } from './reducer';
 import {
   ROOT,
   type BranchInfo,
@@ -12,6 +12,9 @@ import {
   type MergeResult,
   type MergeRule,
   type OnConflict,
+  type OptimisticOp,
+  type OptimisticTx,
+  type PendingAction,
   type Seq,
   type State,
   type StoreOptions,
@@ -23,11 +26,24 @@ const defaultGenId = (): string =>
   globalThis.crypto?.randomUUID?.() ??
   `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
+const hasOwn = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
+const EMPTY_PENDING: readonly PendingAction[] = Object.freeze([]);
+
 function sameRules(a: Record<string, MergeRule>, b: Record<string, MergeRule>): boolean {
   const keysA = Object.keys(a);
   const keysB = Object.keys(b);
   if (keysA.length !== keysB.length) return false;
   return keysA.every((k) => a[k] === b[k]);
+}
+
+interface PendingEntry {
+  readonly id: string;
+  readonly ops: readonly OptimisticOp[];
+  readonly epoch: number;
+  status: 'pending' | 'fulfilled';
+  result?: unknown;
+  resolve: (value: any) => void;
+  reject: (reason?: unknown) => void;
 }
 
 /**
@@ -50,11 +66,17 @@ export class Store implements CollectionHost {
 
   private head: Seq = ROOT;
   private current: State = EMPTY_STATE;
+  private effectiveState: State = EMPTY_STATE;
   private _version = 0;
+
+  private readonly pendingQueue: PendingEntry[] = [];
+  private pendingSnapshot: readonly PendingAction[] = EMPTY_PENDING;
+  private importEpoch = 0;
+  private inOptimisticMutate = false;
 
   private tx: string | null = null;
   private txNesting = 0;
-  private pending = false;
+  private pendingNotification = false;
   private historyPending = false;
 
   readonly history: History;
@@ -75,6 +97,12 @@ export class Store implements CollectionHost {
         this.append(type, payload, parent, branchId, parentState, tx),
       newId: () => this.newId(),
       notifyHistory: () => this.notifyHistory(),
+      assertCanWriteBranch: (type, payload) => {
+        if (this.inOptimisticMutate) {
+          throw new Error('trunkstate: cannot write to a branch inside optimistic mutate; use tx instead');
+        }
+        this.assertNotPendingOnly(type, payload);
+      },
       createBranch: (parentId, base, baseState, name) =>
         this.createBranch(parentId, base, baseState, name),
       mergeBranch: (branch, mergeOpts) => this.mergeBranch(branch, mergeOpts),
@@ -127,7 +155,11 @@ export class Store implements CollectionHost {
     };
   };
 
-  getState = (): State => this.current;
+  getState = (): State => this.effectiveState;
+
+  getConfirmedState = (): State => this.current;
+
+  pending = (): readonly PendingAction[] => this.pendingSnapshot;
 
   newId = (): string => this.genId();
 
@@ -164,7 +196,10 @@ export class Store implements CollectionHost {
       this.txNesting--;
       if (outer) {
         this.tx = null;
-        if (this.pending) this.emit();
+        if (this.pendingNotification) {
+          this.recomputeEffective();
+          this.emit();
+        }
         if (this.historyPending) this.emitHistory();
       }
     }
@@ -177,6 +212,200 @@ export class Store implements CollectionHost {
   };
 
   dispatch = (type: string, payload: unknown): TrunkEvent => {
+    if (this.inOptimisticMutate) {
+      throw new Error('trunkstate: cannot write directly to store inside optimistic mutate; use tx instead');
+    }
+    this.assertNotPendingOnly(type, payload);
+    return this.appendToMain(type, payload);
+  };
+
+  /**
+   * Applies optimistic changes immediately on top of confirmed state without
+   * writing to the log, then confirms into main (in emission order) or rolls
+   * back if `commit` rejects.
+   */
+  optimistic = <R>(
+    mutate: (tx: OptimisticTx) => void,
+    commit: () => Promise<R>,
+  ): Promise<R> => {
+    if (this.inOptimisticMutate) {
+      throw new Error('trunkstate: nested optimistic() calls are not allowed');
+    }
+
+    const ops: OptimisticOp[] = [];
+    let txState = this.effectiveState;
+    const txCollections = new Map<string, Collection<any>>();
+    const txHost: CollectionHost = {
+      getState: () => txState,
+      newId: () => this.genId(),
+      dispatch: (type, payload) => {
+        const fakeEvent: TrunkEvent = Object.freeze({
+          seq: 0,
+          id: '',
+          ts: 0,
+          type,
+          payload,
+          parent: 0,
+          branchId: 'main',
+        });
+        txState = applyEvent(txState, fakeEvent);
+        ops.push(Object.freeze({ type, payload }));
+        return fakeEvent;
+      },
+    };
+    const tx: OptimisticTx = {
+      collection: <T extends { id: string }>(name: string) => {
+        let c = txCollections.get(name);
+        if (!c) {
+          c = createCollection<T>(txHost, name);
+          txCollections.set(name, c);
+        }
+        return c as Collection<T>;
+      },
+    };
+
+    this.inOptimisticMutate = true;
+    try {
+      const ret = mutate(tx) as unknown;
+      if (ret !== null && typeof ret === 'object' && typeof (ret as PromiseLike<unknown>).then === 'function') {
+        void Promise.resolve(ret).catch(() => {});
+        throw new Error('trunkstate: optimistic mutate callback must be synchronous');
+      }
+      if (typeof ret === 'function') {
+        throw new Error('trunkstate: optimistic mutate callback must be synchronous');
+      }
+    } catch (err) {
+      return Promise.reject(err);
+    } finally {
+      this.inOptimisticMutate = false;
+    }
+
+    if (ops.length === 0) {
+      return Promise.resolve(undefined as R);
+    }
+
+    return new Promise<R>((resolve, reject) => {
+      const entry: PendingEntry = {
+        id: this.genId(),
+        ops: Object.freeze(ops),
+        epoch: this.importEpoch,
+        status: 'pending',
+        resolve,
+        reject,
+      };
+      this.pendingQueue.push(entry);
+      this.refreshPendingSnapshot();
+      this.recomputeEffective();
+      this.emit();
+
+      let commitPromise: Promise<R>;
+      try {
+        commitPromise = Promise.resolve(commit());
+      } catch (err) {
+        this.rejectEntry(entry, err);
+        return;
+      }
+
+      commitPromise.then(
+        (res) => {
+          if (entry.epoch !== this.importEpoch) return;
+          entry.status = 'fulfilled';
+          entry.result = res;
+          this.drainPending();
+        },
+        (err) => {
+          if (entry.epoch !== this.importEpoch) return;
+          this.rejectEntry(entry, err);
+        },
+      );
+    });
+  };
+
+  private rejectEntry(entry: PendingEntry, err: unknown): void {
+    const idx = this.pendingQueue.indexOf(entry);
+    if (idx === -1) return;
+    this.pendingQueue.splice(idx, 1);
+    this.refreshPendingSnapshot();
+    this.recomputeEffective();
+    this.emit();
+    entry.reject(err);
+    this.drainPending();
+  }
+
+  private drainPending(): void {
+    while (this.pendingQueue.length > 0 && this.pendingQueue[0].status === 'fulfilled') {
+      const entry = this.pendingQueue[0];
+      if (!this.canApplyOpsToConfirmed(entry.ops)) {
+        this.pendingQueue.shift();
+        this.refreshPendingSnapshot();
+        this.recomputeEffective();
+        this.emit();
+        entry.reject(
+          new Error(
+            'trunkstate: server confirmed optimistic action, but it could not be applied because a target document no longer exists',
+          ),
+        );
+        continue;
+      }
+
+      this.pendingQueue.shift();
+      this.refreshPendingSnapshot();
+      this.batch(() => {
+        for (const op of entry.ops) {
+          this.appendToMain(op.type, op.payload);
+        }
+      });
+      entry.resolve(entry.result);
+    }
+  }
+
+  private canApplyOpsToConfirmed(ops: readonly OptimisticOp[]): boolean {
+    let sim = this.current;
+    for (const op of ops) {
+      const parsed = splitType(op.type);
+      if (!parsed) continue;
+      const { collection, op: kind } = parsed;
+      const p = op.payload as { id: string };
+      const docs = sim[collection];
+      if ((kind === 'update' || kind === 'remove') && (!docs || !hasOwn(docs, p.id))) {
+        return false;
+      }
+      sim = applyEvent(sim, {
+        seq: 0,
+        id: '',
+        ts: 0,
+        type: op.type,
+        payload: op.payload,
+        parent: 0,
+        branchId: 'main',
+      });
+    }
+    return true;
+  }
+
+  private assertNotPendingOnly(type: string, payload: unknown): void {
+    const parsed = splitType(type);
+    if (!parsed) return;
+    const { collection, op } = parsed;
+    const id = (payload as { id: string }).id;
+    const confirmedDocs = this.current[collection];
+    const effectiveDocs = this.effectiveState[collection];
+    const inConfirmed = Boolean(confirmedDocs && hasOwn(confirmedDocs, id));
+    const inEffective = Boolean(effectiveDocs && hasOwn(effectiveDocs, id));
+
+    if (!inConfirmed && inEffective) {
+      if (op === 'insert') {
+        throw new Error(
+          `trunkstate: cannot insert "${collection}/${id}" because that id is reserved by a pending optimistic insert`,
+        );
+      }
+      throw new Error(
+        `trunkstate: cannot ${op} "${collection}/${id}" because it only exists in pending optimistic state`,
+      );
+    }
+  }
+
+  private appendToMain(type: string, payload: unknown): TrunkEvent {
     const { event, nextState } = this.append(
       type,
       payload,
@@ -191,7 +420,32 @@ export class Store implements CollectionHost {
     this.notify();
     this.notifyHistory();
     return event;
-  };
+  }
+
+  private refreshPendingSnapshot(): void {
+    this.pendingSnapshot =
+      this.pendingQueue.length === 0
+        ? EMPTY_PENDING
+        : Object.freeze(this.pendingQueue.map((e) => Object.freeze({ id: e.id, ops: e.ops })));
+  }
+
+  private recomputeEffective(): void {
+    let state = this.current;
+    for (const entry of this.pendingQueue) {
+      for (const op of entry.ops) {
+        state = applyEvent(state, {
+          seq: 0,
+          id: '',
+          ts: 0,
+          type: op.type,
+          payload: op.payload,
+          parent: 0,
+          branchId: 'main',
+        });
+      }
+    }
+    this.effectiveState = state;
+  }
 
   private append(
     type: string,
@@ -267,7 +521,7 @@ export class Store implements CollectionHost {
     if (isMainParent) {
       this.batch(() => {
         for (const ev of plan.events) {
-          this.dispatch(ev.type, ev.payload);
+          this.appendToMain(ev.type, ev.payload);
         }
         branch.setStatus('merged');
         this._version++;
@@ -515,6 +769,10 @@ export class Store implements CollectionHost {
       }
     }
 
+    this.importEpoch++;
+    this.pendingQueue.length = 0;
+    this.refreshPendingSnapshot();
+
     this.events.length = 0;
     this.depth = [0];
     this.children = new Map();
@@ -550,8 +808,11 @@ export class Store implements CollectionHost {
   }
 
   private notify(): void {
-    if (this.txNesting > 0) this.pending = true;
-    else this.emit();
+    if (this.txNesting > 0) this.pendingNotification = true;
+    else {
+      this.recomputeEffective();
+      this.emit();
+    }
   }
 
   private notifyHistory(): void {
@@ -560,7 +821,7 @@ export class Store implements CollectionHost {
   }
 
   private emit(): void {
-    this.pending = false;
+    this.pendingNotification = false;
     for (const l of [...this.listeners]) l();
   }
 

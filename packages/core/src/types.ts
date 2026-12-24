@@ -45,6 +45,32 @@ export interface CollectionHost {
   newId(): string;
 }
 
+export interface OptimisticOp {
+  readonly type: string;
+  readonly payload: unknown;
+}
+
+export interface PendingAction {
+  readonly id: string;
+  readonly ops: readonly OptimisticOp[];
+}
+
+/** Transaction handle passed to store.optimistic() mutate callback. */
+export interface OptimisticTx {
+  collection<T extends { id: string }>(
+    name: string,
+  ): {
+    readonly name: string;
+    readonly options: Readonly<CollectionOptions>;
+    insert(doc: Omit<T, 'id'> & { id?: string }): string;
+    update(id: string, patch: Partial<Omit<T, 'id'>>): void;
+    remove(id: string): void;
+    get(id: string): T | undefined;
+    all(): T[];
+    byId(): Readonly<Record<string, T>>;
+  };
+}
+
 export type BranchStatus = 'open' | 'merged' | 'discarded';
 
 export interface BranchInfo {
