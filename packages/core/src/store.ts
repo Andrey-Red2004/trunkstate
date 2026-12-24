@@ -113,6 +113,7 @@ export class Store implements CollectionHost {
           head: this.head,
           events: this.events,
           branches: this.branchList.map((b) => b.info()),
+          ...(this.preferred.size > 0 ? { preferred: [...this.preferred.entries()] } : {}),
         }),
       import: (json) => this.importLog(json),
       stats: () => ({ events: this.events.length, snapshots: this.snapshots.size }),
@@ -437,6 +438,7 @@ export class Store implements CollectionHost {
       head?: Seq;
       events?: TrunkEvent[];
       branches?: BranchInfo[];
+      preferred?: [Seq, Seq][];
     };
     if (
       (data.version !== 1 && data.version !== 2) ||
@@ -487,6 +489,32 @@ export class Store implements CollectionHost {
       }
     }
 
+    const incomingPreferred: [Seq, Seq][] = [];
+    if (data.preferred !== undefined) {
+      if (!Array.isArray(data.preferred)) {
+        throw new Error('trunkstate: malformed preferred entries');
+      }
+      for (const pair of data.preferred) {
+        if (
+          !Array.isArray(pair) ||
+          pair.length !== 2 ||
+          !Number.isInteger(pair[0]) ||
+          !Number.isInteger(pair[1]) ||
+          pair[0] < 0 ||
+          pair[0] > events.length ||
+          pair[1] < 1 ||
+          pair[1] > events.length
+        ) {
+          throw new Error('trunkstate: malformed preferred entry');
+        }
+        const childEvent = events[pair[1] - 1];
+        if (childEvent.parent !== pair[0] || childEvent.branchId !== 'main') {
+          throw new Error('trunkstate: preferred target does not match main parent');
+        }
+        incomingPreferred.push([pair[0], pair[1]]);
+      }
+    }
+
     this.events.length = 0;
     this.depth = [0];
     this.children = new Map();
@@ -508,6 +536,10 @@ export class Store implements CollectionHost {
       const branch = new Branch(this.bridge, { ...b }, this.stateAt(b.head));
       this.branchList.push(branch);
       this.branchMap.set(b.id, branch);
+    }
+
+    for (const [parent, child] of incomingPreferred) {
+      this.preferred.set(parent, child);
     }
 
     this.head = data.head;

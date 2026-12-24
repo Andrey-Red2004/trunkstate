@@ -284,6 +284,22 @@ describe('export / import', () => {
     expect(b.history.log().at(-1)?.seq).toBe(3);
   });
 
+  it('preserves redo target (preferred) across export and import', () => {
+    const a = setup();
+    a.add('a'); // seq 1
+    a.add('b'); // seq 2
+    a.history.undo(); // back to 1, preferred[1] = 2
+    a.add('c'); // seq 3 (branching from 1)
+    a.history.checkout(2);
+    a.history.undo(); // back to 1, preferred[1] = 2
+
+    const b = setup();
+    b.history.import(a.history.export());
+    expect(b.history.redo()).toBe(true);
+    expect(b.history.head()).toBe(2);
+    expect(b.ids()).toEqual(['a', 'b']);
+  });
+
   it('rejects malformed logs', () => {
     const { history } = setup();
     expect(() => history.import('{"version":2}')).toThrow();
