@@ -356,3 +356,114 @@ describe('persistence: multi-tab revision conflicts', () => {
     pB.stop();
   });
 });
+
+describe('persistence: clear queue, pre-ready clear, and multi-storeName', () => {
+  it('queues clear() and saves so edits during clear() save afterwards without revision conflict', async () => {
+    const inner = memoryAdapter();
+    let releaseClear!: () => void;
+    const adapter: StorageAdapter = {
+      load: inner.load,
+      save: inner.save,
+      clear: async () => {
+        await new Promise<void>((r) => { releaseClear = r; });
+        return inner.clear();
+      },
+    };
+
+    const onError = vi.fn();
+    const s = makeStore();
+    const todos = s.collection<Todo>('todos');
+    const p = persist(s, { adapter, onError, debounceMs: 5 });
+    await p.ready;
+
+    todos.insert({ id: '1', title: 'first', done: false });
+    await p.flush();
+
+    const clearing = p.clear();
+    // Edit while clear() is in flight
+    todos.insert({ id: '2', title: 'after-clear', done: false });
+    await new Promise((r) => setTimeout(r, 20));
+
+    releaseClear();
+    await clearing;
+    await p.flush();
+
+    expect(onError).not.toHaveBeenCalled();
+    const loaded = await inner.load();
+    expect(loaded).not.toBeNull();
+    expect(JSON.parse(loaded!.data).events).toHaveLength(2);
+    p.stop();
+  });
+
+  it('clear() called before ready prevents importing stale data and still works if load fails', async () => {
+    const inner = memoryAdapter();
+    const sOld = makeStore();
+    sOld.collection<Todo>('todos').insert({ id: 'stale', title: 'stale', done: false });
+    await inner.save({ data: sOld.history.export(), rev: 'r1' }, null);
+
+    let releaseLoad!: (v: StorageRecord | null) => void;
+    const slowAdapter: StorageAdapter = {
+      load: () => new Promise((r) => { releaseLoad = r; }),
+      save: inner.save,
+      clear: inner.clear,
+    };
+
+    const s = makeStore();
+    const p = persist(s, { adapter: slowAdapter, debounceMs: 5 });
+    const clearing = p.clear();
+
+    releaseLoad(await inner.load());
+    await p.ready;
+    await clearing;
+
+    expect(s.collection<Todo>('todos').get('stale')).toBeUndefined();
+    expect(await inner.load()).toBeNull();
+    p.stop();
+
+    // Also works if load fails
+    const failingAdapter: StorageAdapter = {
+      load: () => Promise.reject(new Error('load failed')),
+      save: inner.save,
+      clear: vi.fn(inner.clear),
+    };
+    const s2 = makeStore();
+    const p2 = persist(s2, { adapter: failingAdapter });
+    await expect(p2.clear()).resolves.toBeUndefined();
+    expect(failingAdapter.clear).toHaveBeenCalledTimes(1);
+    await expect(p2.ready).rejects.toThrow(/load failed/);
+  });
+
+  it('supports two different storeNames in the same IndexedDB dbName', async () => {
+    const name = dbName('shared-db');
+    const adapterA = indexedDBAdapter({ dbName: name, storeName: 'storeA', key: 'k' });
+    const adapterB = indexedDBAdapter({ dbName: name, storeName: 'storeB', key: 'k' });
+
+    const sA = makeStore();
+    sA.collection<Todo>('todos').insert({ id: 'a', title: 'A', done: false });
+    const pA = persist(sA, { adapter: adapterA });
+    await pA.ready;
+    await pA.flush();
+    pA.stop();
+
+    const sB = makeStore();
+    sB.collection<Todo>('todos').insert({ id: 'b', title: 'B', done: false });
+    const pB = persist(sB, { adapter: adapterB });
+    await pB.ready;
+    await pB.flush();
+    pB.stop();
+
+    const rA = makeStore();
+    const prA = persist(rA, { adapter: adapterA });
+    await prA.ready;
+    expect(rA.collection<Todo>('todos').get('a')?.title).toBe('A');
+    expect(rA.collection<Todo>('todos').get('b')).toBeUndefined();
+    prA.stop();
+
+    const rB = makeStore();
+    const prB = persist(rB, { adapter: adapterB });
+    await prB.ready;
+    expect(rB.collection<Todo>('todos').get('b')?.title).toBe('B');
+    expect(rB.collection<Todo>('todos').get('a')).toBeUndefined();
+    prB.stop();
+  });
+});

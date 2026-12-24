@@ -65,14 +65,34 @@ export function indexedDBAdapter(opts: IndexedDBAdapterOptions): StorageAdapter 
 
   const openDb = (): Promise<IDBDatabase> =>
     new Promise((resolve, reject) => {
-      const req = globalThis.indexedDB.open(dbName, 1);
+      const req = globalThis.indexedDB.open(dbName);
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains(storeName)) {
           db.createObjectStore(storeName);
         }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        if (db.objectStoreNames.contains(storeName)) {
+          resolve(db);
+          return;
+        }
+        const nextVersion = db.version + 1;
+        db.close();
+        const upgradeReq = globalThis.indexedDB.open(dbName, nextVersion);
+        upgradeReq.onupgradeneeded = () => {
+          const udb = upgradeReq.result;
+          if (!udb.objectStoreNames.contains(storeName)) {
+            udb.createObjectStore(storeName);
+          }
+        };
+        upgradeReq.onsuccess = () => resolve(upgradeReq.result);
+        upgradeReq.onerror = () =>
+          reject(upgradeReq.error ?? new Error('trunkstate: failed to upgrade IndexedDB'));
+        upgradeReq.onblocked = () =>
+          reject(new Error('trunkstate: IndexedDB upgrade blocked by another connection'));
+      };
       req.onerror = () => reject(req.error ?? new Error('trunkstate: failed to open IndexedDB'));
     });
 
@@ -172,6 +192,7 @@ export function persist(store: Store, options: PersistOptions): PersistenceHandl
 
   const hasInitialContent = store.history.log().length > 0 || store.history.branches().length > 0;
   let loaded = false;
+  let clearedBeforeLoad = false;
   let stopped = false;
   let isImporting = false;
   let dirty = false;
@@ -179,8 +200,15 @@ export function persist(store: Store, options: PersistOptions): PersistenceHandl
   let terminalError: unknown = null;
   let lastSaveError: unknown = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
-  let activeSave: Promise<void> | null = null;
+  let queue: Promise<void> = Promise.resolve();
+  let saveQueued = false;
   let rejectReadyEarly: ((err: unknown) => void) | null = null;
+
+  const enqueue = (fn: () => Promise<void>): Promise<void> => {
+    const next = queue.then(fn, fn);
+    queue = next.catch(() => {});
+    return next;
+  };
 
   const clearTimer = () => {
     if (timer !== null) {
@@ -241,10 +269,12 @@ export function persist(store: Store, options: PersistOptions): PersistenceHandl
   }
 
   function runSave(): Promise<void> {
-    if (!loaded || stopped || !dirty) return activeSave ?? Promise.resolve();
-    if (activeSave) return activeSave;
+    if (!loaded || stopped || !dirty) return queue;
+    if (saveQueued) return queue;
 
-    activeSave = (async () => {
+    saveQueued = true;
+    return enqueue(async () => {
+      saveQueued = false;
       while (dirty && !stopped) {
         dirty = false;
         lastSaveError = null;
@@ -266,11 +296,7 @@ export function persist(store: Store, options: PersistOptions): PersistenceHandl
           break;
         }
       }
-    })().finally(() => {
-      activeSave = null;
     });
-
-    return activeSave;
   }
 
   const ready = new Promise<void>((resolve, reject) => {
@@ -291,6 +317,12 @@ export function persist(store: Store, options: PersistOptions): PersistenceHandl
       }
 
       if (stopped) return;
+
+      if (clearedBeforeLoad) {
+        loaded = true;
+        resolve();
+        return;
+      }
 
       if (record !== null) {
         if (hasInitialContent) {
@@ -337,9 +369,7 @@ export function persist(store: Store, options: PersistOptions): PersistenceHandl
       throw terminalError ?? new Error('trunkstate: persistence is stopped');
     }
     clearTimer();
-    if (activeSave) {
-      await activeSave;
-    }
+    await queue;
     if (dirty && !stopped) {
       await runSave();
     }
@@ -359,13 +389,14 @@ export function persist(store: Store, options: PersistOptions): PersistenceHandl
   async function clear(): Promise<void> {
     clearTimer();
     dirty = false;
-    if (activeSave) {
-      await activeSave.catch(() => {});
-    }
-    await adapter.clear();
-    if (!stopped) {
-      expectedRev = null;
-    }
+    clearedBeforeLoad = true;
+    await enqueue(async () => {
+      await ready.catch(() => {});
+      await adapter.clear();
+      if (!stopped) {
+        expectedRev = null;
+      }
+    });
   }
 
   return { ready, flush, stop, clear };
