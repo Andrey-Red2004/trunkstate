@@ -9,5 +9,8 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },
+  "devDependencies": {
+    "fake-indexeddb": "^6.0.0"
+  },
   "license": "MIT"
 }

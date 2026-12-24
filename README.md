@@ -4,8 +4,9 @@ State as a **branching event log**. Undo/redo, time travel, named branches with
 three-way field-level merge, and React bindings come from the data model instead
 of add-on libraries.
 
-> Status: **phase (c)** — core log + branches & merge (`trunkstate`) and React
-> bindings (`trunkstate-react`). Persistence & sync (d) and the demo (e) come next.
+> Status: **phase (d1)** — core log + branches & merge (`trunkstate`), React
+> bindings (`trunkstate-react`), and local persistence (`persist`). Optimistic
+> updates, offline sync (d2/d3), and the demo (e) come next.
 
 ## Quick look
 
@@ -83,10 +84,40 @@ function App() {
 - `useHistory()`: subscribes to `history.subscribe` keyed by `history.version()`. Exposes `{ undo, redo, canUndo, canRedo, head, tips, branches, checkout, stateAt }` with stable action identities.
 - `useBranch()`: manages an optional draft branch (`begin(name?)`, `merge(opts?)`, `discard()`, `branch`, `status`, `collection(name)`). Subscribes via `branch.subscribe`, automatically discards open branches on unmount, and is compatible with `React.StrictMode` and SSR.
 
+## Persistence
+
+```ts
+import { createStore, persist, indexedDBAdapter } from 'trunkstate';
+
+const store = createStore();
+const todos = store.collection<Todo>('todos', { merge: { done: 'or' } });
+
+const persistence = persist(store, {
+  adapter: indexedDBAdapter({ dbName: 'my-app', key: 'main' }),
+  debounceMs: 250,
+  onError: (err) => console.error(err),
+});
+
+await persistence.ready; // wait before rendering so restored state is ready
+createRoot(rootEl).render(
+  <TrunkProvider store={store}>
+    <App />
+  </TrunkProvider>,
+);
+```
+
+- `StorageAdapter`: `{ load(), save(record, expectedRev), clear() }` with built-in `indexedDBAdapter` and `memoryAdapter` (useful for tests and SSR).
+- `persistence.ready`: resolves once the stored log is loaded and imported (rejects if the store changed before loading finished, if the store already had data while storage was non-empty, or if stored data is corrupt).
+- `persistence.flush()`: waits for `ready` and any in-flight save, and writes pending changes immediately.
+- `persistence.clear()`: cancels pending debounces, waits for any in-flight save, and clears storage (works even if `ready` rejected).
+- `persistence.stop()`: stops saving and removes lifecycle listeners.
+- **Multi-tab safety**: each save writes a random revision token checked inside the same IndexedDB `readwrite` transaction (`RevisionConflictError` stops saving and notifies `onError` instead of overwriting another tab's data).
+
 ## Known limits
 
 - `batch` does not roll back if the callback throws (use branches for isolated, discardable edits).
-- Persistence (IndexedDB) and offline sync are not implemented yet (planned for phase d).
+- **Persistence**: saves the full `history.export()` payload, so serialization cost grows with log size; there is no log compaction or cross-tab sync yet; branches that were `open` when the page closed remain `open` after restore; `flush()` on `pagehide` / `visibilitychange` is **best effort** (the last few milliseconds of changes may be lost on abrupt unload).
+- Optimistic updates and offline sync (d2/d3) are not implemented yet.
 
 ## Develop
 
