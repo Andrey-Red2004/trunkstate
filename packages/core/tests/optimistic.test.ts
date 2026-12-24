@@ -364,4 +364,36 @@ describe('optimistic: guards, import, no-op, and stability', () => {
     expect((store.getConfirmedState().todos.a as Todo).title).toBe('C');
     expect(onListenerError).toHaveBeenCalledTimes(3);
   });
+
+  it('guards against a throwing onListenerError via queueMicrotask without breaking optimistic()', async () => {
+    const scheduled: Array<() => void> = [];
+    const qSpy = vi.spyOn(globalThis, 'queueMicrotask').mockImplementation((cb) => {
+      scheduled.push(cb);
+    });
+
+    try {
+      const store = createStore({
+        onListenerError: () => {
+          throw new Error('handler-boom');
+        },
+      });
+      store.collection<Todo>('todos').insert({ id: 'a', title: 'A', done: false });
+      store.subscribe(() => {
+        throw new Error('listener-boom');
+      });
+
+      const commit = vi.fn(() => Promise.resolve('done'));
+      const res = await store.optimistic(
+        (tx) => tx.collection<Todo>('todos').update('a', { done: true }),
+        commit,
+      );
+
+      expect(res).toBe('done');
+      expect(commit).toHaveBeenCalledTimes(1);
+      expect(scheduled.length).toBeGreaterThanOrEqual(2);
+      expect(() => scheduled[0]()).toThrow('handler-boom');
+    } finally {
+      qSpy.mockRestore();
+    }
+  });
 });

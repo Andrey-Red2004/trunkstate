@@ -825,7 +825,13 @@ export class Store implements CollectionHost {
 
   private handleListenerError(err: unknown): void {
     if (this.onListenerError) {
-      this.onListenerError(err);
+      try {
+        this.onListenerError(err);
+      } catch (handlerErr) {
+        queueMicrotask(() => {
+          throw handlerErr;
+        });
+      }
     } else {
       queueMicrotask(() => {
         throw err;
