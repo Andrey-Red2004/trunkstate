@@ -31,6 +31,7 @@ export interface StoreOptions {
   now?: () => number;
   genId?: () => string;
   onConflict?: OnConflict;
+  onListenerError?: (error: unknown) => void;
 }
 
 export interface TipInfo {

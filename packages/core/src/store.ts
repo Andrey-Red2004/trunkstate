@@ -63,6 +63,7 @@ export class Store implements CollectionHost {
   private readonly now: () => number;
   private readonly genId: () => string;
   private readonly defaultOnConflict: OnConflict;
+  private readonly onListenerError?: (error: unknown) => void;
 
   private head: Seq = ROOT;
   private current: State = EMPTY_STATE;
@@ -91,12 +92,14 @@ export class Store implements CollectionHost {
     this.now = opts.now ?? Date.now;
     this.genId = opts.genId ?? defaultGenId;
     this.defaultOnConflict = opts.onConflict ?? 'last-write-wins';
+    this.onListenerError = opts.onListenerError;
 
     this.bridge = {
       append: (type, payload, parent, branchId, parentState, tx) =>
         this.append(type, payload, parent, branchId, parentState, tx),
       newId: () => this.newId(),
       notifyHistory: () => this.notifyHistory(),
+      onListenerError: (err) => this.handleListenerError(err),
       assertCanWriteBranch: (type, payload) => {
         if (this.inOptimisticMutate) {
           throw new Error('trunkstate: cannot write to a branch inside optimistic mutate; use tx instead');
@@ -820,14 +823,36 @@ export class Store implements CollectionHost {
     else this.emitHistory();
   }
 
+  private handleListenerError(err: unknown): void {
+    if (this.onListenerError) {
+      this.onListenerError(err);
+    } else {
+      queueMicrotask(() => {
+        throw err;
+      });
+    }
+  }
+
   private emit(): void {
     this.pendingNotification = false;
-    for (const l of [...this.listeners]) l();
+    for (const l of [...this.listeners]) {
+      try {
+        l();
+      } catch (err) {
+        this.handleListenerError(err);
+      }
+    }
   }
 
   private emitHistory(): void {
     this.historyPending = false;
-    for (const l of [...this.historyListeners]) l();
+    for (const l of [...this.historyListeners]) {
+      try {
+        l();
+      } catch (err) {
+        this.handleListenerError(err);
+      }
+    }
   }
 }
 

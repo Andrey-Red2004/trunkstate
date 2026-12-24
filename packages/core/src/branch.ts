@@ -22,6 +22,7 @@ export interface BranchStoreBridge {
   ): { event: TrunkEvent; nextState: State };
   newId(): string;
   notifyHistory(): void;
+  onListenerError(err: unknown): void;
   assertCanWriteBranch(type: string, payload: unknown): void;
   createBranch(parentId: string, base: Seq, baseState: State, name?: string): Branch;
   mergeBranch(branch: Branch, opts?: MergeOptions): MergeResult;
@@ -74,7 +75,13 @@ export class Branch implements BranchHandle, CollectionHost {
 
   /** @internal */
   emit(): void {
-    for (const l of [...this.listeners]) l();
+    for (const l of [...this.listeners]) {
+      try {
+        l();
+      } catch (err) {
+        this.bridge.onListenerError(err);
+      }
+    }
   }
 
   info(): BranchInfo {

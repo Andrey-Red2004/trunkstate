@@ -561,6 +561,32 @@ describe('history.version, history.subscribe, branch.subscribe, and merge rules'
     ).toThrow(/conflicting merge rules/i);
   });
 
+  it('isolates throwing listeners in history.subscribe and branch.subscribe', () => {
+    const onListenerError = vi.fn();
+    const { history } = setup({ onListenerError });
+
+    const goodHistory = vi.fn();
+    history.subscribe(() => {
+      throw new Error('history-boom');
+    });
+    history.subscribe(goodHistory);
+
+    const b = history.branch('feat');
+    expect(goodHistory).toHaveBeenCalledTimes(1);
+
+    const goodBranch = vi.fn();
+    b.subscribe(() => {
+      throw new Error('branch-boom');
+    });
+    b.subscribe(goodBranch);
+
+    b.discard();
+    expect(b.status()).toBe('discarded');
+    expect(goodBranch).toHaveBeenCalledTimes(1);
+    expect(goodHistory).toHaveBeenCalledTimes(2);
+    expect(onListenerError).toHaveBeenCalledTimes(3);
+  });
+
   it('treats identical values (including arrays/objects) on both sides as non-conflicting except for sum', () => {
     type Rich = { id: string; tags: string[]; meta: { a: number }; count: number };
     let idSeq = 0;

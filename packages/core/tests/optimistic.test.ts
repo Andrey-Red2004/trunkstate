@@ -305,4 +305,63 @@ describe('optimistic: guards, import, no-op, and stability', () => {
     expect(store.collection<Todo>('todos').get('late')).toBeUndefined();
     expect(store.history.log()).toHaveLength(0);
   });
+
+  it('isolates throwing listeners on add, confirm, and reject without breaking subsequent actions', async () => {
+    const onListenerError = vi.fn();
+    let n = 0;
+    let ts = 0;
+    const store = createStore({
+      genId: () => `id${++n}`,
+      now: () => ++ts,
+      onListenerError,
+    });
+    const todos = store.collection<Todo>('todos');
+    todos.insert({ id: 'a', title: 'A', done: false });
+
+    let mode: 'add' | 'confirm' | 'reject' | 'none' = 'add';
+    const goodListener = vi.fn();
+    store.subscribe(() => {
+      if (mode !== 'none') throw new Error(`listener-boom-${mode}`);
+    });
+    store.subscribe(goodListener);
+
+    // 1. Throw on add -> commit() still called, promise resolves
+    const d1 = deferred<string>();
+    const commit1 = vi.fn(() => d1.promise);
+    const p1 = store.optimistic(
+      (tx) => tx.collection<Todo>('todos').update('a', { done: true }),
+      commit1,
+    );
+    expect(commit1).toHaveBeenCalledTimes(1);
+    expect(goodListener).toHaveBeenCalledTimes(1);
+
+    // 2. Throw on confirm -> promise still resolves
+    mode = 'confirm';
+    d1.resolve('ok-1');
+    await expect(p1).resolves.toBe('ok-1');
+    expect(goodListener).toHaveBeenCalledTimes(2);
+    expect((store.getConfirmedState().todos.a as Todo).done).toBe(true);
+
+    // 3. Throw on reject -> promise still rejects with commit's error
+    mode = 'none';
+    const d2 = deferred();
+    const p2 = store.optimistic(
+      (tx) => tx.collection<Todo>('todos').update('a', { title: 'B' }),
+      () => d2.promise,
+    );
+    mode = 'reject';
+    d2.reject(new Error('server-fail'));
+    await expect(p2).rejects.toThrow('server-fail');
+    expect(todos.get('a')?.title).toBe('A');
+
+    // 4. Subsequent optimistic action confirms normally
+    mode = 'none';
+    const p3 = store.optimistic(
+      (tx) => tx.collection<Todo>('todos').update('a', { title: 'C' }),
+      () => Promise.resolve('ok-3'),
+    );
+    await expect(p3).resolves.toBe('ok-3');
+    expect((store.getConfirmedState().todos.a as Todo).title).toBe('C');
+    expect(onListenerError).toHaveBeenCalledTimes(3);
+  });
 });
