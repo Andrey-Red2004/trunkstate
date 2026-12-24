@@ -3,7 +3,7 @@ import { render, screen, act, cleanup } from '@testing-library/react';
 import { renderToString } from 'react-dom/server';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createStore } from 'trunkstate';
-import { TrunkProvider, useBranch, useCollection, useHistory, useStore } from '../src';
+import { TrunkProvider, useBranch, useCollection, useHistory, usePending, useStore } from '../src';
 
 type Todo = { id: string; title: string; done: boolean };
 type Note = { id: string; body: string };
@@ -326,5 +326,76 @@ describe('useBranch', () => {
     expect(html).toContain('SSR');
     expect(html).toContain('1');
     expect(html).toContain('none');
+  });
+});
+
+describe('usePending & optimistic renders', () => {
+  it('re-renders on optimistic add, confirm, and reject', async () => {
+    const store = makeStore();
+    store.collection<Todo>('todos').insert({ id: 'a', title: 'A', done: false });
+
+    let renders = 0;
+    function View() {
+      renders++;
+      const todos = useCollection<Todo>('todos');
+      const pending = usePending();
+      return (
+        <div>
+          <span data-testid="done">{String(todos.get('a')?.done)}</span>
+          <span data-testid="pending">{pending.length}</span>
+        </div>
+      );
+    }
+
+    render(
+      <TrunkProvider store={store}>
+        <View />
+      </TrunkProvider>,
+    );
+
+    expect(renders).toBe(1);
+    expect(screen.getByTestId('done').textContent).toBe('false');
+    expect(screen.getByTestId('pending').textContent).toBe('0');
+
+    let resolveCommit!: () => void;
+    let p1!: Promise<void>;
+    act(() => {
+      p1 = store.optimistic(
+        (tx) => tx.collection<Todo>('todos').update('a', { done: true }),
+        () => new Promise<void>((r) => { resolveCommit = r; }),
+      );
+    });
+
+    expect(renders).toBe(2);
+    expect(screen.getByTestId('done').textContent).toBe('true');
+    expect(screen.getByTestId('pending').textContent).toBe('1');
+
+    await act(async () => {
+      resolveCommit();
+      await p1;
+    });
+
+    expect(renders).toBe(3);
+    expect(screen.getByTestId('done').textContent).toBe('true');
+    expect(screen.getByTestId('pending').textContent).toBe('0');
+
+    // Now reject
+    let rejectCommit!: (err: Error) => void;
+    let p2!: Promise<void>;
+    act(() => {
+      p2 = store.optimistic(
+        (tx) => tx.collection<Todo>('todos').update('a', { done: false }),
+        () => new Promise<void>((_, rej) => { rejectCommit = rej; }),
+      );
+    });
+    expect(screen.getByTestId('done').textContent).toBe('false');
+    expect(screen.getByTestId('pending').textContent).toBe('1');
+
+    await act(async () => {
+      rejectCommit(new Error('nope'));
+      await p2.catch(() => {});
+    });
+    expect(screen.getByTestId('done').textContent).toBe('true');
+    expect(screen.getByTestId('pending').textContent).toBe('0');
   });
 });
