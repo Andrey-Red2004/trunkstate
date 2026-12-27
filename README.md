@@ -4,9 +4,9 @@ State as a **branching event log**. Undo/redo, time travel, named branches with
 three-way field-level merge, and React bindings come from the data model instead
 of add-on libraries.
 
-> Status: **phase (d2)** — core log + branches & merge + persistence + optimistic
-> updates (`trunkstate`) and React bindings (`trunkstate-react`). Offline sync
-> (d3) and the demo (e) come next.
+> Status: **phase (d3)** — core log + branches & merge + persistence + optimistic
+> updates + offline sync (`trunkstate`), and React bindings (`trunkstate-react`).
+> The demo app (e) comes next.
 
 ## Quick look
 
@@ -127,11 +127,36 @@ createRoot(rootEl).render(
 - `persistence.stop()`: stops saving and removes lifecycle listeners.
 - **Multi-tab safety**: each save writes a random revision token checked inside the same IndexedDB `readwrite` transaction (`RevisionConflictError` stops saving and notifies `onError` instead of overwriting another tab's data).
 
+## Offline sync
+
+```ts
+import { createStore, createSync, memoryServer } from 'trunkstate';
+
+const server = memoryServer();
+const store = createStore();
+const sync = createSync(store, {
+  transport: server.transport(),
+  clientId: 'tab-1',
+  onError: (err) => console.error(err),
+});
+
+await sync.now(); // pushes confirmed main outbox, then pulls remote entries
+sync.status();    // { pending, cursor, lastError }
+sync.stop();
+```
+
+- **Server-ordered & idempotent**: the server assigns monotonic `serverVersion`s and deduplicates by `mutationId` (`store.newId()`).
+- **Confirmed `main` only**: writes, `undo`/`redo`, `checkout`, branch merges, and confirmed optimistic actions are diffed at field level into `outbox`. Open branches and pending optimistic actions are not synced.
+- **Conflict rules**: last-arrival-wins by default; `'sum'` fields send deltas; `'or'` fields combine with `Boolean(serverVal) || Boolean(incomingVal)` only when *another* `clientId` modified that field after `baseVersion`; updates on deleted docs and duplicate inserts are ignored and reported via `onError`; `undo`/`redo`/`checkout` carry expected values and are ignored if stale.
+- **Remote undo barrier**: pulling changes from other clients advances `remoteBarrierSeq`, preventing `undo()` and `checkout()` from crossing remote changes (`stateAt()` remains unrestricted).
+- **Persisted outbox**: `outbox`, `cursor`, `serverState`, and `remoteBarrierSeq` are saved atomically inside `export()` / `persist()`.
+
 ## Known limits
 
 - `batch` does not roll back if the callback throws (use branches for isolated, discardable edits).
-- **Persistence**: saves the full `history.export()` payload, so serialization cost grows with log size; there is no log compaction or cross-tab sync yet; branches that were `open` when the page closed remain `open` after restore; `flush()` on `pagehide` / `visibilitychange` is **best effort** (the last few milliseconds of changes may be lost on abrupt unload).
-- Offline sync (d3) and the demo app (e) are not implemented yet.
+- **Persistence**: saves the full `history.export()` payload, so serialization cost grows with log size; there is no log compaction yet; branches that were `open` when the page closed remain `open` after restore; `flush()` on `pagehide` / `visibilitychange` is **best effort** (the last few milliseconds of changes may be lost on abrupt unload).
+- **Two tabs & `clear()`**: if two tabs share the same IndexedDB and one stops persisting due to `RevisionConflictError`, its unsent local changes are **lost** when that tab closes. Calling `persistence.clear()` also deletes the locally stored `outbox` and `cursor`, so unsent mutations are lost on reload after `clear()`.
+- **Offline sync**: no automatic background retries, WebSockets, or cross-tab broadcast channel; the demo app (e) is not implemented yet.
 
 ## Develop
 

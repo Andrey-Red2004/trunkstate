@@ -6,6 +6,13 @@ export {
   memoryAdapter,
   persist,
 } from './persist';
+export { createSync, memoryServer } from './sync';
+export type {
+  MemoryServer,
+  SyncHandle,
+  SyncOptions,
+  SyncStatus,
+} from './sync';
 export type {
   IndexedDBAdapterOptions,
   PersistOptions,
@@ -37,6 +44,14 @@ export type {
   Seq,
   State,
   StoreOptions,
+  SyncMutation,
+  SyncOp,
+  SyncPullResult,
+  SyncPushResult,
+  SyncServerEntry,
+  SyncStateSnapshot,
+  SyncTransport,
+  SyncWarning,
   TipInfo,
   TrunkEvent,
 } from './types';
