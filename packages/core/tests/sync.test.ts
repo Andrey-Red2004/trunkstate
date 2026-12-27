@@ -416,4 +416,111 @@ describe('sync: seeded fuzzing convergence', () => {
     expectSameState(clients[1].store, clients[2].store);
     for (const c of clients) c.sync.stop();
   });
+
+  it('does not duplicate sum deltas when push succeeds, pull fails, and client reloads after another write', async () => {
+    const server = memoryServer();
+    const baseTransport = server.transport();
+    let failPull = false;
+    const transport = {
+      push: baseTransport.push,
+      pull: async (since: number) => {
+        if (failPull) throw new Error('pull-network-error');
+        return baseTransport.pull(since);
+      },
+    };
+
+    const a1 = makeClient('A');
+    const syncA1 = createSync(a1.store, { transport, clientId: 'A', onError: () => {} });
+    a1.todos.insert({ id: '1', title: 'base', done: false, count: 0 });
+    await syncA1.now();
+
+    a1.todos.update('1', { count: 5 }); // +5 sum delta
+    failPull = true;
+    await syncA1.now(); // push succeeds, pull fails!
+
+    a1.todos.update('1', { title: 'after-failed-pull' });
+    const exported = a1.store.history.export();
+    syncA1.stop();
+
+    // Reload into new store
+    const a2 = makeClient('A');
+    a2.store.history.import(exported);
+    failPull = false;
+    const syncA2 = createSync(a2.store, { transport, clientId: 'A' });
+    await syncA2.now();
+
+    expect(a2.todos.get('1')?.count).toBe(5);
+    expect(a2.todos.get('1')?.title).toBe('after-failed-pull');
+    syncA2.stop();
+  });
+
+  it('converges with exact expected sum across seeded fuzzing with reloads and pull failures', async () => {
+    let seed = 4242;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+
+    const server = memoryServer();
+    const baseTransport = server.transport();
+    let failPull = false;
+    const transport = {
+      push: baseTransport.push,
+      pull: async (since: number) => {
+        if (failPull) throw new Error('flaky-pull');
+        return baseTransport.pull(since);
+      },
+    };
+
+    const clients = [makeClient('C1'), makeClient('C2')].map((c, idx) => ({
+      ...c,
+      id: `C${idx + 1}`,
+      sync: createSync(c.store, { transport, clientId: `C${idx + 1}`, onError: () => {} }),
+    }));
+
+    // Seed initial doc so sum deltas accumulate cleanly
+    clients[0].todos.insert({ id: 'counter', title: 'c', done: false, count: 0 });
+    await clients[0].sync.now();
+    await clients[1].sync.now();
+
+    let expectedTotal = 0;
+
+    for (let step = 0; step < 50; step++) {
+      const idx = Math.floor(rand() * clients.length);
+      const c = clients[idx];
+      const op = rand();
+
+      if (op < 0.45) {
+        const cur = c.todos.get('counter');
+        if (cur) {
+          const delta = Math.floor(rand() * 5) + 1;
+          c.todos.update('counter', { count: (cur.count ?? 0) + delta });
+          expectedTotal += delta;
+        }
+      } else if (op < 0.55) {
+        // Reload client via export/import
+        const snap = c.store.history.export();
+        c.sync.stop();
+        const fresh = makeClient(c.id);
+        fresh.store.history.import(snap);
+        c.store = fresh.store;
+        c.todos = fresh.todos;
+        c.sync = createSync(c.store, { transport, clientId: c.id, onError: () => {} });
+      } else if (op < 0.8) {
+        failPull = rand() < 0.4;
+        await c.sync.now();
+        failPull = false;
+      } else {
+        c.todos.update('counter', { title: `t-${step}` });
+      }
+    }
+
+    failPull = false;
+    for (const c of clients) await c.sync.now();
+    for (const c of clients) await c.sync.now();
+
+    expectSameState(clients[0].store, clients[1].store);
+    expect(clients[0].todos.get('counter')?.count).toBe(expectedTotal);
+    for (const c of clients) c.sync.stop();
+  });
 });

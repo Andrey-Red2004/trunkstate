@@ -460,7 +460,6 @@ export function createSync(store: Store, options: SyncOptions): SyncHandle {
         for (const w of res.warnings) {
           onError?.(w);
         }
-        outbox = outbox.filter((item) => item.mutationId !== m.mutationId);
       }
 
       const pullRes = await transport.pull(cursor);
