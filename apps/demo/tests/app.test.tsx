@@ -5,12 +5,41 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { App } from '../src/App';
 import { SERVER_LOG_KEY } from '../src/runtime';
 
+function installAsyncFakeLocks() {
+  let held = false;
+  const fakeLocks = {
+    request: async (
+      _name: string,
+      opts: { ifAvailable?: boolean },
+      cb: (lock: unknown) => Promise<void>,
+    ) => {
+      if (opts.ifAvailable && held) {
+        await cb(null);
+        return;
+      }
+      held = true;
+      try {
+        await cb({ name: _name });
+      } finally {
+        // Simulate browser's asynchronous lock release
+        await new Promise((r) => setTimeout(r, 10));
+        held = false;
+      }
+    },
+  };
+  Object.defineProperty(globalThis.navigator, 'locks', {
+    configurable: true,
+    value: fakeLocks,
+  });
+}
+
 afterEach(() => {
   cleanup();
 });
 
 beforeEach(() => {
   localStorage.clear();
+  installAsyncFakeLocks();
 });
 
 describe('demo App UI', () => {
@@ -88,5 +117,42 @@ describe('demo App UI', () => {
     await waitFor(() => {
       expect(screen.getByText('Dispositivo A')).toBeTruthy();
     });
+  });
+
+  it('keeps single open draft, disables Editar on other notes, and keeps Cancelar visible when edited note is deleted', async () => {
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Dispositivo A')).toBeTruthy();
+    });
+
+    // Create two notes on Device A
+    const titleInput = screen.getAllByPlaceholderText('Título')[0];
+    fireEvent.change(titleInput, { target: { value: 'Nota A' } });
+    fireEvent.click(screen.getAllByRole('button', { name: 'Crear nota' })[0]);
+
+    // Open draft on Nota A
+    fireEvent.click(screen.getAllByRole('button', { name: 'Editar' })[0]);
+    expect(screen.getByLabelText('Título borrador')).toBeTruthy();
+
+    // Create Nota B while draft is open
+    fireEvent.change(titleInput, { target: { value: 'Nota B' } });
+    fireEvent.click(screen.getAllByRole('button', { name: 'Crear nota' })[0]);
+
+    // Editar buttons on Device A must be disabled with explanation
+    const editButtons = screen.getAllByRole('button', { name: 'Editar' });
+    expect((editButtons[0] as HTMLButtonElement).disabled).toBe(true);
+    expect((editButtons[1] as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText(/borrador abierto/i)).toBeTruthy();
+
+    // Delete Nota A while it is being edited in draft
+    fireEvent.click(screen.getAllByRole('button', { name: 'Borrar' })[0]);
+
+    // Editor and Cancelar stay visible with warning, and Cancelar closes the draft
+    expect(screen.getByText(/eliminada/i)).toBeTruthy();
+    const cancelBtn = screen.getByRole('button', { name: 'Cancelar' });
+    expect(cancelBtn).toBeTruthy();
+    fireEvent.click(cancelBtn);
+    expect(screen.queryByRole('button', { name: 'Cancelar' })).toBeNull();
   });
 });

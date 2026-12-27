@@ -37,7 +37,7 @@ export function App() {
   const handleConfirmReset = async () => {
     if (!runtime) return;
     await runtime.reset();
-    runtime.dispose();
+    await runtime.dispose();
     setConfirmReset(false);
     setRuntime(null);
     const next = await createDemoRuntime();

@@ -41,7 +41,7 @@ export interface DemoRuntime {
   readonly error?: string;
   readonly devices?: readonly [DeviceRuntime, DeviceRuntime];
   reset(): Promise<void>;
-  dispose(): void;
+  dispose(): Promise<void>;
 }
 
 export interface DemoRuntimeOptions {
@@ -92,33 +92,38 @@ export async function createDemoRuntime(opts: DemoRuntimeOptions = {}): Promise<
     opts.lockManager !== undefined ? opts.lockManager : globalThis.navigator?.locks;
 
   let releaseLock: (() => void) | null = null;
+  let lockPromise: Promise<unknown> = Promise.resolve();
   if (locks) {
-    const acquired = await new Promise<boolean>((resolve) => {
-      void locks.request(LOCK_NAME, { ifAvailable: true }, (lock) => {
-        if (!lock) {
-          resolve(false);
-          return Promise.resolve();
-        }
-        resolve(true);
-        return new Promise<void>((res) => {
-          releaseLock = res;
-        });
+    let resolveAcquired!: (ok: boolean) => void;
+    const acquiredPromise = new Promise<boolean>((r) => {
+      resolveAcquired = r;
+    });
+    lockPromise = locks.request(LOCK_NAME, { ifAvailable: true }, (lock) => {
+      if (!lock) {
+        resolveAcquired(false);
+        return Promise.resolve();
+      }
+      resolveAcquired(true);
+      return new Promise<void>((res) => {
+        releaseLock = res;
       });
     });
+    const acquired = await acquiredPromise;
 
     if (!acquired) {
+      await lockPromise.catch(() => { });
       return {
         status: 'locked',
         error: 'Ya hay otra pestaña de la demo abierta. Cierra la otra pestaña para evitar conflictos.',
-        async reset() {},
-        dispose() {},
+        async reset() { },
+        async dispose() { },
       };
     }
   }
 
   let devices: [DeviceRuntime, DeviceRuntime] | undefined;
 
-  const dispose = () => {
+  const dispose = async () => {
     if (devices) {
       for (const d of devices) {
         d.sync.stop();
@@ -127,6 +132,7 @@ export async function createDemoRuntime(opts: DemoRuntimeOptions = {}): Promise<
     }
     releaseLock?.();
     releaseLock = null;
+    await lockPromise.catch(() => { });
   };
 
   const reset = async () => {
