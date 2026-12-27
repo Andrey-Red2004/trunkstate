@@ -83,7 +83,14 @@ function DeviceInner({ device }: { device: DeviceRuntime }) {
     setSyncStatus(device.sync.status());
   };
 
+  const hasOpenDraft = branch.status === 'open';
+  const draftCol = branch.branch && hasOpenDraft ? branch.collection<Note>('notes') : null;
+  const draftNote = editingId && draftCol ? draftCol.get(editingId) : undefined;
+  const mainNoteExists = editingId ? Boolean(notes.get(editingId)) : false;
+  const undoBlockedByBarrier = history.head > 0 && !history.canUndo;
+
   const startDraft = (id: string) => {
+    if (hasOpenDraft) return;
     branch.begin(`edit-${id}`);
     setEditingId(id);
   };
@@ -107,10 +114,6 @@ function DeviceInner({ device }: { device: DeviceRuntime }) {
       setActionError(err instanceof Error ? err.message : String(err));
     }
   };
-
-  const draftCol = branch.branch && branch.status === 'open' ? branch.collection<Note>('notes') : null;
-  const draftNote = editingId && draftCol ? draftCol.get(editingId) : undefined;
-  const undoBlockedByBarrier = history.head > 0 && !history.canUndo;
 
   return (
     <section className="panel" aria-label={device.label}>
@@ -184,27 +187,43 @@ function DeviceInner({ device }: { device: DeviceRuntime }) {
         <button type="submit">Crear nota</button>
       </form>
 
-      {draftNote && draftCol && (
+      {hasOpenDraft && draftCol && (
         <div className="note-card">
-          <strong>Borrador ({branch.branch?.name})</strong>
-          <div className="row" style={{ marginTop: 6 }}>
-            <input
-              aria-label="Título borrador"
-              value={draftNote.title}
-              onChange={(e) => draftCol.update(draftNote.id, { title: e.target.value })}
-            />
-            <input
-              aria-label="Contenido borrador"
-              value={draftNote.body}
-              onChange={(e) => draftCol.update(draftNote.id, { body: e.target.value })}
-            />
-            <button type="button" onClick={saveDraft}>
-              Guardar
-            </button>
-            <button type="button" onClick={cancelDraft}>
-              Cancelar
-            </button>
+          <div className="row" style={{ justifyContent: 'space-between' }}>
+            <strong>Borrador ({branch.branch?.name})</strong>
+            <span className="muted">
+              Hay un borrador abierto: guárdalo o cancélalo antes de editar otra nota.
+            </span>
           </div>
+          {draftNote && mainNoteExists ? (
+            <div className="row" style={{ marginTop: 6 }}>
+              <input
+                aria-label="Título borrador"
+                value={draftNote.title}
+                onChange={(e) => draftCol.update(draftNote.id, { title: e.target.value })}
+              />
+              <input
+                aria-label="Contenido borrador"
+                value={draftNote.body}
+                onChange={(e) => draftCol.update(draftNote.id, { body: e.target.value })}
+              />
+              <button type="button" onClick={saveDraft}>
+                Guardar
+              </button>
+              <button type="button" onClick={cancelDraft}>
+                Cancelar
+              </button>
+            </div>
+          ) : (
+            <div className="row" style={{ marginTop: 6 }}>
+              <span className="alert">
+                La nota que estás editando fue eliminada. Solo puedes cancelar este borrador.
+              </span>
+              <button type="button" onClick={cancelDraft}>
+                Cancelar
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -217,7 +236,7 @@ function DeviceInner({ device }: { device: DeviceRuntime }) {
                 <button type="button" onClick={() => void handleTogglePin(n)}>
                   {n.pinned ? 'Desfijar' : 'Fijar'}
                 </button>
-                <button type="button" onClick={() => startDraft(n.id)}>
+                <button type="button" disabled={hasOpenDraft} onClick={() => startDraft(n.id)}>
                   Editar
                 </button>
                 <button type="button" onClick={() => notes.remove(n.id)}>
