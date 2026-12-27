@@ -18,6 +18,8 @@ import {
   type Seq,
   type State,
   type StoreOptions,
+  type SyncMutation,
+  type SyncStateSnapshot,
   type TipInfo,
   type TrunkEvent,
 } from './types';
@@ -58,6 +60,9 @@ export class Store implements CollectionHost {
   private snapshots = new Map<Seq, State>();
   private readonly listeners = new Set<() => void>();
   private readonly historyListeners = new Set<() => void>();
+  private readonly mainConfirmedListeners = new Set<
+    (kind: 'write' | 'undo' | 'redo' | 'checkout' | 'import' | 'sync') => void
+  >();
 
   private readonly snapshotEvery: number;
   private readonly now: () => number;
@@ -69,6 +74,14 @@ export class Store implements CollectionHost {
   private current: State = EMPTY_STATE;
   private effectiveState: State = EMPTY_STATE;
   private _version = 0;
+  private remoteBarrierSeq: Seq = ROOT;
+  private syncStateData: {
+    cursor: number;
+    outbox: readonly SyncMutation[];
+    serverState: State;
+  } = { cursor: 0, outbox: [], serverState: EMPTY_STATE };
+  private currentTransitionKind: 'write' | 'undo' | 'redo' | 'checkout' | 'import' | 'sync' = 'write';
+  private mainConfirmedPending = false;
 
   private readonly pendingQueue: PendingEntry[] = [];
   private pendingSnapshot: readonly PendingAction[] = EMPTY_PENDING;
@@ -115,12 +128,15 @@ export class Store implements CollectionHost {
     this.history = {
       undo: () => this.undo(),
       redo: () => this.redo(),
-      canUndo: () => this.head !== ROOT,
+      canUndo: () => this.canUndo(),
       canRedo: () => this.nextOf(this.head) !== undefined,
       head: () => this.head,
       checkout: (seq) => {
         this.assertSeq(seq);
-        this.moveTo(seq);
+        if (this.remoteBarrierSeq !== ROOT && !this.isDescendantOf(seq, this.remoteBarrierSeq)) {
+          throw new Error('trunkstate: cannot checkout past remote sync barrier');
+        }
+        this.moveTo(seq, 'checkout');
       },
       stateAt: (seq) => {
         this.assertSeq(seq);
@@ -138,14 +154,29 @@ export class Store implements CollectionHost {
       branch: (name) => this.createBranch('main', this.head, this.current, name),
       branches: () => this.branchList.map((b) => b.info()),
       getBranch: (id) => this.branchMap.get(id),
-      export: () =>
-        JSON.stringify({
+      export: () => {
+        const hasSync =
+          this.syncStateData.cursor > 0 ||
+          this.syncStateData.outbox.length > 0 ||
+          this.remoteBarrierSeq > 0;
+        return JSON.stringify({
           version: 2,
           head: this.head,
           events: this.events,
           branches: this.branchList.map((b) => b.info()),
           ...(this.preferred.size > 0 ? { preferred: [...this.preferred.entries()] } : {}),
-        }),
+          ...(hasSync
+            ? {
+                syncState: {
+                  cursor: this.syncStateData.cursor,
+                  outbox: this.syncStateData.outbox,
+                  serverState: this.syncStateData.serverState,
+                  remoteBarrierSeq: this.remoteBarrierSeq,
+                },
+              }
+            : {}),
+        });
+      },
       import: (json) => this.importLog(json),
       stats: () => ({ events: this.events.length, snapshots: this.snapshots.size }),
     };
@@ -204,6 +235,7 @@ export class Store implements CollectionHost {
           this.emit();
         }
         if (this.historyPending) this.emitHistory();
+        if (this.mainConfirmedPending) this.emitMainConfirmed();
       }
     }
   };
@@ -408,7 +440,75 @@ export class Store implements CollectionHost {
     }
   }
 
-  private appendToMain(type: string, payload: unknown): TrunkEvent {
+  /** @internal */
+  _getMergeRules(collection: string): Record<string, MergeRule> | undefined {
+    return this.collectionRules.get(collection);
+  }
+
+  /** @internal */
+  _getImportEpoch(): number {
+    return this.importEpoch;
+  }
+
+  /** @internal */
+  _getSyncState(): SyncStateSnapshot {
+    return {
+      cursor: this.syncStateData.cursor,
+      outbox: this.syncStateData.outbox,
+      serverState: this.syncStateData.serverState,
+      remoteBarrierSeq: this.remoteBarrierSeq,
+    };
+  }
+
+  /** @internal */
+  _setSyncState(next: {
+    cursor: number;
+    outbox: readonly SyncMutation[];
+    serverState: State;
+  }): void {
+    this.syncStateData = next;
+    this._version++;
+    this.notifyHistory();
+  }
+
+  /** @internal */
+  _subscribeMainConfirmed(
+    listener: (kind: 'write' | 'undo' | 'redo' | 'checkout' | 'import' | 'sync') => void,
+  ): () => void {
+    this.mainConfirmedListeners.add(listener);
+    return () => {
+      this.mainConfirmedListeners.delete(listener);
+    };
+  }
+
+  /** @internal */
+  _applyRemotePull(
+    ops: readonly { type: string; payload: unknown }[],
+    setBarrier: boolean,
+    nextSync: { cursor: number; outbox: readonly SyncMutation[]; serverState: State },
+  ): void {
+    this.batch(() => {
+      this.currentTransitionKind = 'sync';
+      for (const op of ops) {
+        this.appendToMain(op.type, op.payload, 'sync');
+      }
+      if (setBarrier) {
+        this.remoteBarrierSeq = this.head;
+      }
+      this.syncStateData = nextSync;
+      this._version++;
+      this.historyPending = true;
+      if (ops.length > 0) {
+        this.mainConfirmedPending = true;
+      }
+    });
+  }
+
+  private appendToMain(
+    type: string,
+    payload: unknown,
+    kind: 'write' | 'sync' = 'write',
+  ): TrunkEvent {
     const { event, nextState } = this.append(
       type,
       payload,
@@ -422,6 +522,7 @@ export class Store implements CollectionHost {
     this.current = nextState;
     this.notify();
     this.notifyHistory();
+    this.notifyMainConfirmed(kind);
     return event;
   }
 
@@ -641,17 +742,30 @@ export class Store implements CollectionHost {
     return state;
   }
 
-  private moveTo(seq: Seq): void {
+  private canUndo(): boolean {
+    return this.head !== ROOT && this.head > this.remoteBarrierSeq;
+  }
+
+  private isDescendantOf(seq: Seq, ancestor: Seq): boolean {
+    let cur = seq;
+    while (cur > ancestor) {
+      cur = this.event(cur).parent;
+    }
+    return cur === ancestor;
+  }
+
+  private moveTo(seq: Seq, kind: 'undo' | 'redo' | 'checkout' = 'checkout'): void {
     if (seq === this.head) return;
     this.head = seq;
     this.current = this.stateAt(seq);
     this._version++;
     this.notify();
     this.notifyHistory();
+    this.notifyMainConfirmed(kind);
   }
 
   private undo(): boolean {
-    if (this.head === ROOT) return false;
+    if (!this.canUndo()) return false;
     const tx = this.event(this.head).tx;
     let node = this.head;
     do {
@@ -660,8 +774,13 @@ export class Store implements CollectionHost {
         this.preferred.set(e.parent, node);
       }
       node = e.parent;
-    } while (tx !== undefined && node !== ROOT && this.event(node).tx === tx);
-    this.moveTo(node);
+    } while (
+      tx !== undefined &&
+      node !== ROOT &&
+      node > this.remoteBarrierSeq &&
+      this.event(node).tx === tx
+    );
+    this.moveTo(node, 'undo');
     return true;
   }
 
@@ -674,7 +793,7 @@ export class Store implements CollectionHost {
       if (n === undefined || this.event(n).tx !== tx) break;
       node = n;
     }
-    this.moveTo(node);
+    this.moveTo(node, 'redo');
     return true;
   }
 
@@ -696,6 +815,7 @@ export class Store implements CollectionHost {
       events?: TrunkEvent[];
       branches?: BranchInfo[];
       preferred?: [Seq, Seq][];
+      syncState?: SyncStateSnapshot;
     };
     if (
       (data.version !== 1 && data.version !== 2) ||
@@ -772,6 +892,39 @@ export class Store implements CollectionHost {
       }
     }
 
+    let incomingSync: SyncStateSnapshot = {
+      cursor: 0,
+      outbox: [],
+      serverState: EMPTY_STATE,
+      remoteBarrierSeq: ROOT,
+    };
+    if (data.syncState !== undefined) {
+      const s = data.syncState;
+      if (
+        !s ||
+        typeof s !== 'object' ||
+        !Number.isInteger(s.cursor) ||
+        s.cursor < 0 ||
+        !Number.isInteger(s.remoteBarrierSeq) ||
+        s.remoteBarrierSeq < 0 ||
+        s.remoteBarrierSeq > events.length ||
+        !Array.isArray(s.outbox) ||
+        !s.serverState ||
+        typeof s.serverState !== 'object'
+      ) {
+        throw new Error('trunkstate: malformed syncState');
+      }
+      if (s.remoteBarrierSeq > 0 && events[s.remoteBarrierSeq - 1].branchId !== 'main') {
+        throw new Error('trunkstate: remoteBarrierSeq must point to a main event');
+      }
+      incomingSync = {
+        cursor: s.cursor,
+        outbox: s.outbox,
+        serverState: s.serverState,
+        remoteBarrierSeq: s.remoteBarrierSeq,
+      };
+    }
+
     this.importEpoch++;
     this.pendingQueue.length = 0;
     this.refreshPendingSnapshot();
@@ -805,9 +958,36 @@ export class Store implements CollectionHost {
 
     this.head = data.head;
     this.current = this.stateAt(this.head);
+    this.remoteBarrierSeq = incomingSync.remoteBarrierSeq;
+    this.syncStateData = {
+      cursor: incomingSync.cursor,
+      outbox: incomingSync.outbox,
+      serverState: incomingSync.serverState,
+    };
     this._version++;
     this.notify();
     this.notifyHistory();
+    this.notifyMainConfirmed('import');
+  }
+
+  private notifyMainConfirmed(
+    kind: 'write' | 'undo' | 'redo' | 'checkout' | 'import' | 'sync',
+  ): void {
+    this.currentTransitionKind = kind;
+    if (this.txNesting > 0) this.mainConfirmedPending = true;
+    else this.emitMainConfirmed();
+  }
+
+  private emitMainConfirmed(): void {
+    this.mainConfirmedPending = false;
+    const kind = this.currentTransitionKind;
+    for (const l of [...this.mainConfirmedListeners]) {
+      try {
+        l(kind);
+      } catch (err) {
+        this.handleListenerError(err);
+      }
+    }
   }
 
   private notify(): void {

@@ -72,6 +72,81 @@ export interface OptimisticTx {
   };
 }
 
+export type SyncOp =
+  | {
+      readonly kind: 'insert';
+      readonly collection: string;
+      readonly id: string;
+      readonly doc: Record<string, unknown>;
+    }
+  | {
+      readonly kind: 'set';
+      readonly collection: string;
+      readonly id: string;
+      readonly field: string;
+      readonly value: unknown;
+      readonly rule?: MergeRule;
+      readonly expected?: unknown;
+      readonly hasExpected?: boolean;
+    }
+  | {
+      readonly kind: 'delta';
+      readonly collection: string;
+      readonly id: string;
+      readonly field: string;
+      readonly delta: number;
+    }
+  | {
+      readonly kind: 'remove';
+      readonly collection: string;
+      readonly id: string;
+      readonly expectedDoc?: Record<string, unknown>;
+    };
+
+export interface SyncMutation {
+  readonly mutationId: string;
+  readonly clientId: string;
+  readonly baseVersion: number;
+  readonly ops: readonly SyncOp[];
+}
+
+export interface SyncServerEntry {
+  readonly serverVersion: number;
+  readonly mutationId: string;
+  readonly clientId: string;
+  readonly ops: readonly SyncOp[];
+}
+
+export interface SyncWarning {
+  readonly code: 'doc-deleted' | 'doc-exists' | 'stale-expected';
+  readonly mutationId: string;
+  readonly collection: string;
+  readonly id: string;
+  readonly field?: string;
+}
+
+export interface SyncPushResult {
+  readonly serverVersion: number;
+  readonly warnings: readonly SyncWarning[];
+}
+
+export interface SyncPullResult {
+  readonly serverVersion: number;
+  readonly entries: readonly SyncServerEntry[];
+}
+
+export interface SyncTransport {
+  push(mutation: SyncMutation): Promise<SyncPushResult>;
+  pull(sinceVersion: number): Promise<SyncPullResult>;
+}
+
+export interface SyncStateSnapshot {
+  readonly cursor: number;
+  readonly outbox: readonly SyncMutation[];
+  readonly serverState: State;
+  readonly remoteBarrierSeq: Seq;
+}
+
 export type BranchStatus = 'open' | 'merged' | 'discarded';
 
 export interface BranchInfo {
